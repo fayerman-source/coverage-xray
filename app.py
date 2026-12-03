@@ -197,7 +197,7 @@ def send_trace(messages, output, latency_ms, session_id, case_id, steps):
         "project_id": env("PRISM_PROJECT_ID"),
         "model": MODEL_NAME,
         "input_messages": messages,
-        "output_message": {"role": "assistant", "content": output},
+        "output_message": output,
         "latency_ms": latency_ms,
         "trace_id": trace_id,
         "session_id": session_id,
