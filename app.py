@@ -92,11 +92,13 @@ def claimed_amount(text):
     for c in CLAIMS:
         if c["text"] in text:
             return c["amount"]
-    m = re.search(r"claimed amount:\s*\$([\d,]+)", text, re.I)
+    m = re.search(r"(?:claimed amount|amount claimed)\s*:?\s*\$([\d,]+)", text, re.I)
     if m:
         return money(m.group(1))
     nums = [money(x) for x in re.findall(r"\$[\d,]+(?:\.\d+)?", text)]
-    return sum(nums) if nums else None
+    if prompt_version() == "v1":
+        return sum(nums) if nums else None
+    return None  # v2: don't guess a total from scattered figures
 
 
 def case_id_for(text):
@@ -217,6 +219,60 @@ def send_trace(messages, output, latency_ms, session_id, case_id, steps):
 
 # ---------- core ----------
 
+
+
+POLICY_NUMBERS = {re.sub(r"[,$]", "", x) for x in re.findall(r"\$?[\d,]+(?:\.\d+)?%?", POLICY)}
+
+
+def guard_answer(result, steps):
+    """v2: a policy answer may only state figures that appear in the policy, with verified quotes."""
+    if result.get("decision") != "answer":
+        return result
+    text = str(result.get("answer") or "")
+    figs = {re.sub(r"[,$]", "", x) for x in re.findall(r"\$[\d,]+(?:\.\d+)?|\b\d+(?:\.\d+)?%", text)}
+    unsupported = sorted(f for f in figs if f not in POLICY_NUMBERS)
+    bad_quotes = (result.get("quote_check") or {}).get("unverified") or []
+    if unsupported or bad_quotes:
+        steps.append({"name": "answer_guard", "unsupported_figures": unsupported, "unverified_quotes": bad_quotes})
+        result["answer"] = ("The policy does not state that figure, so I won't give one. "
+                            "I've sent your question to an adjuster to confirm.")
+        result["needs_human"] = True
+        result["clauses"] = [c for c in result.get("clauses") or [] if c.get("verified")]
+    return result
+
+def compute_payout(result, steps):
+    """v2: the model classifies; code does the arithmetic (cap first, then deductible)."""
+    if result.get("decision") == "answer" or "covered_amount" not in result:
+        return result
+    def num(x):
+        try:
+            return float(x)
+        except Exception:
+            return None
+    covered, limit, ded = num(result.get("covered_amount")), num(result.get("limit")), num(result.get("deductible")) or 0.0
+    if covered is None:
+        return result
+    roles = {str(c.get("role")) for c in result.get("clauses") or []}
+    if covered > 0 and "grant" not in roles:
+        steps.append({"name": "no_grant_guard", "note": "no granting clause cited; nothing payable"})
+        result["decision"], covered = "denied", 0.0
+        result["reason"] = (result.get("reason") or "") + " No clause granting coverage was cited, so nothing is payable."
+    capped = min(covered, limit) if limit is not None else covered
+    payout = max(0.0, capped - ded)
+    math = [f"Covered amount: ${covered:,.0f}"]
+    if limit is not None:
+        math.append(f"Apply limit ${limit:,.0f}: ${capped:,.0f}")
+    math.append(f"Subtract deductible ${ded:,.0f}: ${payout:,.0f}")
+    result["math_steps"] = math + [m for m in (result.get("math_steps") or []) if "$" not in str(m)]
+    if result.get("decision") == "denied" or covered == 0:
+        result["payable"], result["conditional_estimate"] = 0, None
+    elif result.get("needs_human") or result.get("decision") == "refer":
+        result["payable"], result["conditional_estimate"] = None, payout
+    else:
+        result["payable"] = payout
+    steps.append({"name": "payout_math", "covered": covered, "limit": limit, "deductible": ded, "payout": payout})
+    return result
+
 def assess(claim, session_id=None):
     session_id = session_id or str(uuid.uuid4())
     case_id = case_id_for(claim)
@@ -232,12 +288,18 @@ def assess(claim, session_id=None):
     latency = int((time.time() - t0) * 1000)
     steps.append({"name": "model_decision", "latency_ms": latency})
     result = parse_json(raw)
+    if not isinstance(result, dict) and prompt_version() != "v1":
+        steps.append({"name": "retry_unreadable_output"})
+        raw = call_model(messages)
+        result = parse_json(raw)
     if not isinstance(result, dict):
         result = {"decision": "refer", "payable": None, "conditional_estimate": None, "needs_human": True,
                   "reason": "The model's answer could not be read as a decision; sent to the adjuster.",
                   "math_steps": [], "clauses": [], "raw": raw[:2000]}
     steps.append({"name": "clause_lookup", "clauses": [c.get("id") for c in result.get("clauses") or []]})
     result = check_quotes(result)
+    result = compute_payout(result, steps)
+    result = guard_answer(result, steps)
     steps.append({"name": "quote_check", **result["quote_check"]})
     if result.get("needs_human") or result.get("decision") == "refer":
         steps.append({"name": "human_referral", "reason": result.get("reason")})
@@ -263,6 +325,10 @@ def fmt_money(x):
 def reply_text(r):
     if r.get("error"):
         return r["error"]
+    if r.get("decision") == "answer":
+        ids = [str(c.get("id")) for c in r.get("clauses") or []]
+        cite = f" (Source: {', '.join(ids)}.)" if ids else ""
+        return f"{r.get('answer') or r.get('reason') or ''}{cite}"
     d = str(r.get("decision", "refer")).replace("_", " ")
     parts = [f"Decision: {d}."]
     if r.get("needs_human") or r.get("decision") == "refer":
