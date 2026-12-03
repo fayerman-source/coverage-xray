@@ -217,6 +217,40 @@ def send_trace(messages, output, latency_ms, session_id, case_id, steps):
 
 # ---------- core ----------
 
+
+def compute_payout(result, steps):
+    """v2: the model classifies; code does the arithmetic (cap first, then deductible)."""
+    if result.get("decision") == "answer" or "covered_amount" not in result:
+        return result
+    def num(x):
+        try:
+            return float(x)
+        except Exception:
+            return None
+    covered, limit, ded = num(result.get("covered_amount")), num(result.get("limit")), num(result.get("deductible")) or 0.0
+    if covered is None:
+        return result
+    roles = {str(c.get("role")) for c in result.get("clauses") or []}
+    if covered > 0 and "grant" not in roles:
+        steps.append({"name": "no_grant_guard", "note": "no granting clause cited; nothing payable"})
+        result["decision"], covered = "denied", 0.0
+        result["reason"] = (result.get("reason") or "") + " No clause granting coverage was cited, so nothing is payable."
+    capped = min(covered, limit) if limit is not None else covered
+    payout = max(0.0, capped - ded)
+    math = [f"Covered amount: ${covered:,.0f}"]
+    if limit is not None:
+        math.append(f"Apply limit ${limit:,.0f}: ${capped:,.0f}")
+    math.append(f"Subtract deductible ${ded:,.0f}: ${payout:,.0f}")
+    result["math_steps"] = math + [m for m in (result.get("math_steps") or []) if "$" not in str(m)]
+    if result.get("decision") == "denied" or covered == 0:
+        result["payable"], result["conditional_estimate"] = 0, None
+    elif result.get("needs_human") or result.get("decision") == "refer":
+        result["payable"], result["conditional_estimate"] = None, payout
+    else:
+        result["payable"] = payout
+    steps.append({"name": "payout_math", "covered": covered, "limit": limit, "deductible": ded, "payout": payout})
+    return result
+
 def assess(claim, session_id=None):
     session_id = session_id or str(uuid.uuid4())
     case_id = case_id_for(claim)
@@ -232,12 +266,17 @@ def assess(claim, session_id=None):
     latency = int((time.time() - t0) * 1000)
     steps.append({"name": "model_decision", "latency_ms": latency})
     result = parse_json(raw)
+    if not isinstance(result, dict) and prompt_version() != "v1":
+        steps.append({"name": "retry_unreadable_output"})
+        raw = call_model(messages)
+        result = parse_json(raw)
     if not isinstance(result, dict):
         result = {"decision": "refer", "payable": None, "conditional_estimate": None, "needs_human": True,
                   "reason": "The model's answer could not be read as a decision; sent to the adjuster.",
                   "math_steps": [], "clauses": [], "raw": raw[:2000]}
     steps.append({"name": "clause_lookup", "clauses": [c.get("id") for c in result.get("clauses") or []]})
     result = check_quotes(result)
+    result = compute_payout(result, steps)
     steps.append({"name": "quote_check", **result["quote_check"]})
     if result.get("needs_human") or result.get("decision") == "refer":
         steps.append({"name": "human_referral", "reason": result.get("reason")})
