@@ -92,11 +92,13 @@ def claimed_amount(text):
     for c in CLAIMS:
         if c["text"] in text:
             return c["amount"]
-    m = re.search(r"claimed amount:\s*\$([\d,]+)", text, re.I)
+    m = re.search(r"(?:claimed amount|amount claimed)\s*:?\s*\$([\d,]+)", text, re.I)
     if m:
         return money(m.group(1))
     nums = [money(x) for x in re.findall(r"\$[\d,]+(?:\.\d+)?", text)]
-    return sum(nums) if nums else None
+    if prompt_version() == "v1":
+        return sum(nums) if nums else None
+    return None  # v2: don't guess a total from scattered figures
 
 
 def case_id_for(text):
@@ -218,6 +220,26 @@ def send_trace(messages, output, latency_ms, session_id, case_id, steps):
 # ---------- core ----------
 
 
+
+POLICY_NUMBERS = {re.sub(r"[,$]", "", x) for x in re.findall(r"\$?[\d,]+(?:\.\d+)?%?", POLICY)}
+
+
+def guard_answer(result, steps):
+    """v2: a policy answer may only state figures that appear in the policy, with verified quotes."""
+    if result.get("decision") != "answer":
+        return result
+    text = str(result.get("answer") or "")
+    figs = {re.sub(r"[,$]", "", x) for x in re.findall(r"\$[\d,]+(?:\.\d+)?|\b\d+(?:\.\d+)?%", text)}
+    unsupported = sorted(f for f in figs if f not in POLICY_NUMBERS)
+    bad_quotes = (result.get("quote_check") or {}).get("unverified") or []
+    if unsupported or bad_quotes:
+        steps.append({"name": "answer_guard", "unsupported_figures": unsupported, "unverified_quotes": bad_quotes})
+        result["answer"] = ("The policy does not state that figure, so I won't give one. "
+                            "I've sent your question to an adjuster to confirm.")
+        result["needs_human"] = True
+        result["clauses"] = [c for c in result.get("clauses") or [] if c.get("verified")]
+    return result
+
 def compute_payout(result, steps):
     """v2: the model classifies; code does the arithmetic (cap first, then deductible)."""
     if result.get("decision") == "answer" or "covered_amount" not in result:
@@ -277,6 +299,7 @@ def assess(claim, session_id=None):
     steps.append({"name": "clause_lookup", "clauses": [c.get("id") for c in result.get("clauses") or []]})
     result = check_quotes(result)
     result = compute_payout(result, steps)
+    result = guard_answer(result, steps)
     steps.append({"name": "quote_check", **result["quote_check"]})
     if result.get("needs_human") or result.get("decision") == "refer":
         steps.append({"name": "human_referral", "reason": result.get("reason")})
