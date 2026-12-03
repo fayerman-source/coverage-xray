@@ -1,0 +1,188 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Coverage X-Ray</title>
+<style>
+  :root{
+    --bg:#0b1020; --panel:#121a2e; --panel2:#18223b; --line:#25304d; --text:#e6ebf5; --muted:#8b97b3;
+    --grant:#22c55e; --limit:#f59e0b; --exclude:#ef4444; --unverified:#94a3b8; --accent:#60a5fa;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--text);font:15px/1.5 Inter,system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+  header{display:flex;align-items:center;gap:14px;padding:14px 22px;border-bottom:1px solid var(--line);background:linear-gradient(90deg,#0f1730,#0b1020)}
+  .logo{width:34px;height:34px;border-radius:8px;background:conic-gradient(from 200deg,var(--grant),var(--limit),var(--exclude),var(--accent),var(--grant));display:grid;place-items:center;font-weight:800;color:#0b1020}
+  h1{font-size:19px;margin:0;letter-spacing:.3px}
+  .tag{color:var(--muted);font-size:13px}
+  .bar{display:flex;gap:10px;padding:14px 22px;border-bottom:1px solid var(--line);flex-wrap:wrap;align-items:flex-start}
+  select,textarea,button{font:inherit;color:var(--text);background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:9px 11px}
+  select{max-width:420px}
+  textarea{flex:1;min-width:300px;height:62px;resize:vertical}
+  button{background:var(--accent);color:#06101f;font-weight:700;border:none;cursor:pointer;padding:10px 18px}
+  button:disabled{opacity:.5;cursor:wait}
+  button.ghost{background:transparent;color:var(--accent);border:1px solid var(--accent);font-weight:600}
+  main{display:grid;grid-template-columns:1.05fr 1fr;gap:18px;padding:18px 22px;height:calc(100vh - 170px);min-height:520px}
+  .pane{background:var(--panel);border:1px solid var(--line);border-radius:12px;overflow:auto;padding:16px 18px}
+  .pane h2{font-size:12px;text-transform:uppercase;letter-spacing:1.4px;color:var(--muted);margin:0 0 10px}
+  .pol h3{font-size:14px;margin:16px 0 6px;color:#c7d2fe}
+  .pol .title{font-size:16px;font-weight:700;margin-bottom:4px}
+  .pol .note{color:var(--muted);font-size:12.5px}
+  .cl{padding:6px 10px;margin:3px 0;border-radius:7px;border-left:4px solid transparent;transition:background .3s, box-shadow .3s}
+  .cl .id{font-weight:800;color:var(--muted);margin-right:6px;font-variant-numeric:tabular-nums}
+  .cl.grant{background:rgba(34,197,94,.13);border-left-color:var(--grant)}
+  .cl.limit,.cl.condition{background:rgba(245,158,11,.13);border-left-color:var(--limit)}
+  .cl.exclude{background:rgba(239,68,68,.14);border-left-color:var(--exclude)}
+  .cl.unverified{background:rgba(148,163,184,.08);border:1px dashed var(--unverified);border-left-width:4px}
+  .cl.flash{box-shadow:0 0 0 2px #fff, 0 0 24px rgba(255,255,255,.35)}
+  .cl .roletag{float:right;font-size:11px;text-transform:uppercase;letter-spacing:1px;font-weight:800;padding:1px 7px;border-radius:99px}
+  .badge{display:inline-block;font-size:26px;font-weight:900;letter-spacing:.5px;padding:8px 18px;border-radius:10px;text-transform:uppercase}
+  .b-covered{background:rgba(34,197,94,.18);color:var(--grant);border:1px solid var(--grant)}
+  .b-partly_covered{background:rgba(245,158,11,.16);color:var(--limit);border:1px solid var(--limit)}
+  .b-denied{background:rgba(239,68,68,.16);color:var(--exclude);border:1px solid var(--exclude)}
+  .b-refer{background:rgba(96,165,250,.16);color:var(--accent);border:1px solid var(--accent)}
+  .pay{font-size:34px;font-weight:900;margin:12px 0 2px;font-variant-numeric:tabular-nums}
+  .pay small{display:block;font-size:13px;font-weight:500;color:var(--muted)}
+  .noauth{font-size:18px;font-weight:800;color:var(--accent);margin:12px 0 2px}
+  .wf{margin:16px 0 6px}
+  .wf .row{display:grid;grid-template-columns:130px 1fr 92px;align-items:center;gap:10px;margin:6px 0;font-size:13px}
+  .wf .track{height:18px;background:#0d1426;border-radius:5px;overflow:hidden;border:1px solid var(--line)}
+  .wf .fill{height:100%;border-radius:4px;transition:width .9s cubic-bezier(.2,.8,.2,1)}
+  .wf .amt{text-align:right;font-variant-numeric:tabular-nums;font-weight:700}
+  .chips{display:flex;flex-wrap:wrap;gap:7px;margin:10px 0}
+  .chip{cursor:pointer;font-size:12.5px;font-weight:700;padding:4px 10px;border-radius:99px;border:1px solid}
+  .chip.grant{color:var(--grant);border-color:var(--grant)} .chip.limit,.chip.condition{color:var(--limit);border-color:var(--limit)}
+  .chip.exclude{color:var(--exclude);border-color:var(--exclude)} .chip.unverified{color:var(--unverified);border-style:dashed;border-color:var(--unverified)}
+  .sec{margin-top:16px} .sec h4{margin:0 0 6px;font-size:12px;text-transform:uppercase;letter-spacing:1.2px;color:var(--muted)}
+  ol{margin:0;padding-left:20px} li{margin:3px 0}
+  .reason{background:var(--panel2);border-radius:8px;padding:10px 12px;border:1px solid var(--line)}
+  a{color:var(--accent)}
+  .empty{color:var(--muted);text-align:center;margin-top:80px}
+  .spinner{width:46px;height:46px;border-radius:50%;border:4px solid var(--line);border-top-color:var(--accent);animation:spin 1s linear infinite;margin:70px auto 14px}
+  @keyframes spin{to{transform:rotate(360deg)}}
+  footer{position:fixed;bottom:0;left:0;right:0;padding:7px 22px;font-size:12px;color:var(--muted);border-top:1px solid var(--line);background:#0a0f1d;display:flex;gap:18px}
+  .ok{color:var(--grant)} .bad{color:var(--exclude)}
+  .legend{display:flex;gap:12px;font-size:12px;color:var(--muted);margin-bottom:8px}
+  .legend span::before{content:"";display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:5px;vertical-align:-1px;background:var(--c)}
+  .err{color:var(--exclude);font-weight:700}
+</style>
+</head>
+<body>
+<header>
+  <div class="logo">X</div>
+  <div><h1>Coverage X-Ray</h1><div class="tag">A draft coverage call for the adjuster, with every clause it relied on. Synthetic data only.</div></div>
+</header>
+<div class="bar">
+  <select id="pick"><option value="">Pick a sample claim…</option></select>
+  <textarea id="claim" placeholder="Or describe a claim against policy EM-000-DEMO…"></textarea>
+  <button id="go">Assess claim</button>
+  <button id="speak" class="ghost" style="display:none">🔊 Read aloud</button>
+</div>
+<main>
+  <section class="pane pol" id="policy"><h2>Policy EM-000-DEMO</h2></section>
+  <section class="pane" id="out"><h2>Draft coverage call</h2><div class="empty">Pick a sample claim and press <b>Assess claim</b>.</div></section>
+</main>
+<footer><span id="f-agent">agent: …</span><span id="f-ver">prompt: …</span><span id="f-trace">trace: …</span><span id="f-cfg"></span></footer>
+<script>
+const $ = s => document.querySelector(s);
+const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+const money = x => (x===null||x===undefined||isNaN(+x)) ? "—" : "$" + Math.round(+x).toLocaleString();
+let CLAIMS = [], last = null, cfg = {};
+
+async function init(){
+  const [h, c, p] = await Promise.all([fetch("/health").then(r=>r.json()), fetch("/api/claims").then(r=>r.json()), fetch("/api/policy").then(r=>r.json())]);
+  cfg = h.configured; CLAIMS = c;
+  $("#f-agent").textContent = "agent_id: " + h.agent_id; $("#f-ver").textContent = "prompt: " + h.prompt_version;
+  $("#f-cfg").innerHTML = Object.entries(cfg).map(([k,v]) => `${k} <span class="${v?'ok':'bad'}">${v?'✓':'not configured'}</span>`).join(" · ");
+  c.forEach(x => { const o = document.createElement("option"); o.value = x.id; o.textContent = `#${x.id} · ${money(x.amount)} · ${x.text.slice(0,70)}…`; $("#pick").appendChild(o); });
+  renderPolicy(p.text);
+}
+
+function renderPolicy(text){
+  const el = $("#policy"); let html = `<h2>Policy EM-000-DEMO</h2><div class="legend"><span style="--c:var(--grant)">grants</span><span style="--c:var(--limit)">limits</span><span style="--c:var(--exclude)">excludes</span><span style="--c:var(--unverified)">unverified quote</span></div>`;
+  for (const line of text.split("\n")){
+    const t = line.trim(); if (!t) continue;
+    if (t.startsWith("# ")) html += `<div class="title">${esc(t.slice(2))}</div>`;
+    else if (t.startsWith("## ")) html += `<h3>${esc(t.slice(3))}</h3>`;
+    else { const m = t.match(/^-\s*([A-Z]+\d+)\.\s*(.*)$/);
+      if (m) html += `<div class="cl" data-id="${m[1]}"><span class="id">${m[1]}</span>${esc(m[2])}</div>`;
+      else html += `<div class="note">${esc(t.replace(/^-\s*/,""))}</div>`; }
+  }
+  el.innerHTML = html;
+}
+
+function paint(clauses){
+  document.querySelectorAll(".cl").forEach(d => { d.className = "cl"; d.querySelector(".roletag")?.remove(); });
+  for (const c of clauses || []){
+    const id = String(c.id||"").toUpperCase().replace(/[^A-Z0-9]/g,"");
+    const d = document.querySelector(`.cl[data-id="${id}"]`); if (!d) continue;
+    const role = c.verified === false ? "unverified" : (c.role || "grant");
+    d.classList.add(role);
+    const color = {grant:"var(--grant)",limit:"var(--limit)",condition:"var(--limit)",exclude:"var(--exclude)",unverified:"var(--unverified)"}[role];
+    d.insertAdjacentHTML("afterbegin", `<span class="roletag" style="color:${color};border:1px solid ${color}">${role}</span>`);
+  }
+}
+
+function flash(id){
+  const d = document.querySelector(`.cl[data-id="${id}"]`); if (!d) return;
+  d.scrollIntoView({behavior:"smooth", block:"center"}); d.classList.add("flash"); setTimeout(()=>d.classList.remove("flash"), 1400);
+}
+
+function render(r){
+  last = r;
+  const out = $("#out");
+  if (r.error){ out.innerHTML = `<h2>Draft coverage call</h2><p class="err">${esc(r.error)}</p>`; return; }
+  const dec = String(r.decision||"refer"); const refer = r.needs_human || dec === "refer";
+  const claimed = r.claimed ?? null;
+  const paid = refer ? (r.conditional_estimate ?? null) : (r.payable ?? 0);
+  let head = `<span class="badge b-${esc(dec)}">${esc(dec.replace("_"," "))}</span>`;
+  head += refer ? `<div class="noauth">No payment authorized — sent to adjuster${r.conditional_estimate!=null?`<div class="pay">${money(r.conditional_estimate)}<small>conditional estimate for the adjuster</small></div>`:""}</div>`
+                : `<div class="pay">${money(r.payable)}<small>proposed payable</small></div>`;
+  let wf = "";
+  if (claimed){
+    const pct = v => Math.max(0, Math.min(100, (+v / claimed) * 100));
+    const reduced = paid==null ? claimed : Math.max(0, claimed - paid);
+    wf = `<div class="wf"><h4 style="margin:0 0 6px;font-size:12px;text-transform:uppercase;letter-spacing:1.2px;color:var(--muted)">Money</h4>
+      <div class="row"><span>Claimed</span><div class="track"><div class="fill" style="width:0;background:var(--accent)" data-w="100"></div></div><span class="amt">${money(claimed)}</span></div>
+      <div class="row"><span>Not paid</span><div class="track"><div class="fill" style="width:0;background:var(--exclude)" data-w="${pct(reduced)}"></div></div><span class="amt">−${money(reduced)}</span></div>
+      <div class="row"><span>${refer?"Conditional":"Payable"}</span><div class="track"><div class="fill" style="width:0;background:${refer?'var(--limit)':'var(--grant)'}" data-w="${pct(paid||0)}"></div></div><span class="amt">${money(paid)}</span></div></div>`;
+  }
+  const chips = (r.clauses||[]).map(c => { const role = c.verified===false ? "unverified" : (c.role||"grant"); const id = String(c.id||"").toUpperCase().replace(/[^A-Z0-9]/g,"");
+      return `<span class="chip ${role}" data-id="${id}" title="${esc(c.quote)}">${esc(id)} · ${role}</span>`; }).join("");
+  const steps = (r.math_steps||[]).map(s => `<li>${esc(s)}</li>`).join("");
+  const ev = (r.evidence||[]).map(e => `<li><a href="${esc(e.url)}" target="_blank" rel="noopener">${esc(e.title||e.url)}</a></li>`).join("");
+  out.innerHTML = `<h2>Draft coverage call</h2>${head}${wf}
+    <div class="sec"><h4>Clauses relied on (click to see in the policy)</h4><div class="chips">${chips||'<span class="tag">none cited</span>'}</div></div>
+    ${steps?`<div class="sec"><h4>Math</h4><ol>${steps}</ol></div>`:""}
+    <div class="sec"><h4>Why</h4><div class="reason">${esc(r.reason)}</div></div>
+    ${ev?`<div class="sec"><h4>Public evidence (Tavily)</h4><ul>${ev}</ul></div>`:""}
+    ${r.raw?`<div class="sec"><h4>Raw model output</h4><pre style="white-space:pre-wrap;font-size:12px">${esc(r.raw)}</pre></div>`:""}`;
+  requestAnimationFrame(()=>document.querySelectorAll(".fill").forEach(f=>f.style.width=f.dataset.w+"%"));
+  out.querySelectorAll(".chip").forEach(c => c.onclick = () => flash(c.dataset.id));
+  paint(r.clauses);
+  const t = r.trace||{};
+  $("#f-agent").textContent = "agent_id: " + r.agent_id; $("#f-ver").textContent = "prompt: " + r.prompt_version;
+  $("#f-trace").innerHTML = t.sent ? `trace <span class="ok">sent ✓</span> ${esc((t.trace_id||"").slice(0,8))}` : `trace <span class="bad">not sent</span> (${esc(t.why||t.status||"")})`;
+  $("#speak").style.display = cfg.elevenlabs ? "" : "none";
+}
+
+$("#pick").onchange = e => { const c = CLAIMS.find(x => String(x.id) === e.target.value); if (c) $("#claim").value = c.text; };
+$("#go").onclick = async () => {
+  const claim = $("#claim").value.trim(); if (!claim) return;
+  $("#go").disabled = true; paint([]);
+  $("#out").innerHTML = `<h2>Draft coverage call</h2><div class="spinner"></div><div class="empty" style="margin-top:0">Reading the policy… (can take up to a minute)</div>`;
+  try { const r = await fetch("/api/assess", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({claim})}); render(await r.json()); }
+  catch(e){ render({error: "Request failed: " + e}); }
+  finally { $("#go").disabled = false; }
+};
+$("#speak").onclick = async () => {
+  if (!last) return;
+  const refer = last.needs_human || last.decision === "refer";
+  const text = `Draft decision: ${String(last.decision).replace("_"," ")}. ` + (refer ? "No payment authorized. This claim goes to an adjuster. " : `Proposed payment ${money(last.payable)}. `) + (last.reason||"");
+  const r = await fetch("/api/speak", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({text})});
+  if (r.ok){ new Audio(URL.createObjectURL(await r.blob())).play(); }
+};
+init();
+</script>
+</body>
+</html>

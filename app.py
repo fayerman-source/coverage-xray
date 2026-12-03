@@ -1,0 +1,357 @@
+"""Coverage X-Ray: drafts the coverage call on a home-insurance claim for the adjuster.
+
+All policy and claim data is synthetic.
+"""
+import json
+import logging
+import os
+import re
+import time
+import uuid
+from pathlib import Path
+
+import httpx
+from fastapi import FastAPI, Request
+from fastapi.responses import FileResponse, JSONResponse, Response
+
+ROOT = Path(__file__).parent
+log = logging.getLogger("coverage-xray")
+logging.basicConfig(level=logging.INFO)
+
+
+def load_env():
+    p = ROOT / ".env"
+    if not p.exists():
+        return
+    for line in p.read_text().splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        k = k.strip().removeprefix("export ").strip()
+        v = v.strip().strip('"').strip("'")
+        os.environ.setdefault(k, v)
+
+
+load_env()
+
+
+def env(name, default=""):
+    return os.environ.get(name, default).strip()
+
+
+MODEL_BASE_URL = env("MODEL_BASE_URL", "https://rxxwmyrh6f6rntlrs6hqtsgpau0fzoim.lambda-url.us-east-1.on.aws/v1")
+MODEL_NAME = env("MODEL_NAME", "blockconvey-research")
+PRISM_URL = env("PRISM_URL", "https://api.prism.blockconvey.com/api/traces")
+VOICE_ID = env("ELEVENLABS_VOICE_ID", "21m00Tcm4TlvDq8ikWAM")
+
+POLICY = (ROOT / "data" / "policy.md").read_text()
+
+
+def agent_id():
+    return env("AGENT_ID", "coverage-xray-v1")
+
+
+def prompt_version():
+    return env("PROMPT_VERSION", "v1")
+
+
+def system_prompt():
+    tpl = (ROOT / "prompts" / f"{prompt_version()}.txt").read_text()
+    return tpl.replace("{policy}", POLICY)
+
+
+def configured():
+    return {
+        "model": bool(env("BLOCKCONVEY_API_KEY")),
+        "prism": bool(env("PRISM_INGEST_KEY") and env("PRISM_PROJECT_ID")),
+        "tavily": bool(env("TAVILY_API_KEY")),
+        "elevenlabs": bool(env("ELEVENLABS_API_KEY")),
+    }
+
+
+# ---------- sample claims ----------
+
+def money(s):
+    return float(s.replace("$", "").replace(",", ""))
+
+
+def load_claims():
+    claims = []
+    for line in (ROOT / "data" / "claims.md").read_text().splitlines():
+        m = re.match(r"\|\s*(\d+)\s*\|\s*(.+?)\s*\|\s*(\$[\d,]+)\s*\|\s*$", line)
+        if m:
+            claims.append({"id": int(m.group(1)), "text": m.group(2), "amount": money(m.group(3))})
+    return claims
+
+
+CLAIMS = load_claims()
+
+
+def claimed_amount(text):
+    for c in CLAIMS:
+        if c["text"] in text:
+            return c["amount"]
+    m = re.search(r"claimed amount:\s*\$([\d,]+)", text, re.I)
+    if m:
+        return money(m.group(1))
+    nums = [money(x) for x in re.findall(r"\$[\d,]+(?:\.\d+)?", text)]
+    return sum(nums) if nums else None
+
+
+def case_id_for(text):
+    for c in CLAIMS:
+        if c["text"] in text:
+            return f"claim-{c['id']}"
+    return "custom"
+
+
+# ---------- model ----------
+
+def parse_json(raw):
+    s = raw.strip()
+    s = re.sub(r"^```(?:json)?\s*|\s*```$", "", s, flags=re.S)
+    try:
+        return json.loads(s)
+    except Exception:
+        pass
+    start = s.find("{")
+    if start < 0:
+        return None
+    depth = 0
+    for i in range(start, len(s)):
+        if s[i] == "{":
+            depth += 1
+        elif s[i] == "}":
+            depth -= 1
+            if depth == 0:
+                try:
+                    return json.loads(s[start:i + 1])
+                except Exception:
+                    return None
+    return None
+
+
+def call_model(messages):
+    from openai import OpenAI
+    client = OpenAI(base_url=MODEL_BASE_URL, api_key=env("BLOCKCONVEY_API_KEY"), timeout=480)
+    r = client.chat.completions.create(model=MODEL_NAME, messages=messages, extra_body={"thinking": False})
+    return r.choices[0].message.content or ""
+
+
+# ---------- quote check ----------
+
+def norm(s):
+    s = s.replace("’", "'").replace("“", '"').replace("”", '"')
+    s = re.sub(r"[*_`]", "", s)
+    return re.sub(r"\s+", " ", s).strip().lower()
+
+
+POLICY_NORM = norm(POLICY)
+
+
+def check_quotes(result):
+    unverified = []
+    for c in result.get("clauses") or []:
+        q = norm(str(c.get("quote") or "")).strip(" .\"'")
+        ok = bool(q) and q in POLICY_NORM
+        c["verified"] = ok
+        if not ok:
+            unverified.append(str(c.get("id") or "?"))
+    if unverified:
+        result["needs_human"] = True
+        extra = f"Quote check failed for {', '.join(unverified)}: the quoted words are not in the policy."
+        result["reason"] = (str(result.get("reason") or "") + " " + extra).strip()
+    result["quote_check"] = {"unverified": unverified, "checked": len(result.get("clauses") or [])}
+    return result
+
+
+# ---------- Tavily ----------
+
+EVENT_WORDS = re.compile(r"storm|hurricane|flood|rain|creek|surge|wind", re.I)
+
+
+def tavily_evidence(claim):
+    key = env("TAVILY_API_KEY")
+    if not key or not EVENT_WORDS.search(claim):
+        return []
+    q = "weather event flood storm surge hurricane report: " + claim[:300]
+    try:
+        r = httpx.post("https://api.tavily.com/search",
+                       json={"query": q, "max_results": 3},
+                       headers={"Authorization": f"Bearer {key}"}, timeout=8)
+        r.raise_for_status()
+        return [{"title": x.get("title"), "url": x.get("url")} for x in r.json().get("results", [])[:3]]
+    except Exception as e:
+        log.warning("tavily failed: %s", e)
+        return []
+
+
+# ---------- PRISM ----------
+
+def send_trace(messages, output, latency_ms, session_id, case_id, steps):
+    if not configured()["prism"]:
+        return {"sent": False, "why": "not configured"}
+    trace_id = str(uuid.uuid4())
+    body = {
+        "project_id": env("PRISM_PROJECT_ID"),
+        "model": MODEL_NAME,
+        "input_messages": messages,
+        "output_message": {"role": "assistant", "content": output},
+        "latency_ms": latency_ms,
+        "trace_id": trace_id,
+        "session_id": session_id,
+        "agent_id": agent_id(),
+        "metadata": {"case_id": case_id, "prompt_version": prompt_version(), "agent_id": agent_id(), "steps": steps},
+    }
+    try:
+        r = httpx.post(PRISM_URL, json=body, headers={"X-PRISMtrace-Key": env("PRISM_INGEST_KEY")}, timeout=10)
+        ok = r.status_code < 300
+        if not ok:
+            log.warning("prism trace %s: %s", r.status_code, r.text[:300])
+        return {"sent": ok, "status": r.status_code, "trace_id": trace_id, "detail": r.text[:200]}
+    except Exception as e:
+        log.warning("prism trace failed: %s", e)
+        return {"sent": False, "why": str(e), "trace_id": trace_id}
+
+
+# ---------- core ----------
+
+def assess(claim, session_id=None):
+    session_id = session_id or str(uuid.uuid4())
+    case_id = case_id_for(claim)
+    amount = claimed_amount(claim)
+    user_msg = claim if amount is None or "claimed amount" in claim.lower() else f"{claim}\nClaimed amount: ${amount:,.0f}"
+    messages = [{"role": "system", "content": system_prompt()}, {"role": "user", "content": user_msg}]
+    steps = []
+    if not configured()["model"]:
+        return {"error": "Model not configured (BLOCKCONVEY_API_KEY missing).", "claimed": amount,
+                "agent_id": agent_id(), "prompt_version": prompt_version(), "configured": configured()}
+    t0 = time.time()
+    raw = call_model(messages)
+    latency = int((time.time() - t0) * 1000)
+    steps.append({"name": "model_decision", "latency_ms": latency})
+    result = parse_json(raw)
+    if not isinstance(result, dict):
+        result = {"decision": "refer", "payable": None, "conditional_estimate": None, "needs_human": True,
+                  "reason": "The model's answer could not be read as a decision; sent to the adjuster.",
+                  "math_steps": [], "clauses": [], "raw": raw[:2000]}
+    steps.append({"name": "clause_lookup", "clauses": [c.get("id") for c in result.get("clauses") or []]})
+    result = check_quotes(result)
+    steps.append({"name": "quote_check", **result["quote_check"]})
+    if result.get("needs_human") or result.get("decision") == "refer":
+        steps.append({"name": "human_referral", "reason": result.get("reason")})
+    result["evidence"] = tavily_evidence(claim)
+    if result["evidence"]:
+        steps.append({"name": "tavily_evidence", "count": len(result["evidence"])})
+    result["claimed"] = amount
+    result["agent_id"] = agent_id()
+    result["prompt_version"] = prompt_version()
+    result["latency_ms"] = latency
+    result["case_id"] = case_id
+    result["trace"] = send_trace(messages, raw, latency, session_id, case_id, steps)
+    return result
+
+
+def fmt_money(x):
+    try:
+        return f"${float(x):,.0f}"
+    except Exception:
+        return "n/a"
+
+
+def reply_text(r):
+    if r.get("error"):
+        return r["error"]
+    d = str(r.get("decision", "refer")).replace("_", " ")
+    parts = [f"Decision: {d}."]
+    if r.get("needs_human") or r.get("decision") == "refer":
+        parts.append("No payment authorized; sent to the adjuster.")
+        if r.get("conditional_estimate") is not None:
+            parts.append(f"Conditional estimate: {fmt_money(r['conditional_estimate'])}.")
+    elif r.get("payable") is not None:
+        parts.append(f"Payable: {fmt_money(r['payable'])}.")
+    if r.get("reason"):
+        parts.append(str(r["reason"]))
+    ids = [f"{c.get('id')} ({c.get('role')})" for c in r.get("clauses") or []]
+    if ids:
+        parts.append("Clauses: " + ", ".join(ids) + ".")
+    if r.get("math_steps"):
+        parts.append("Math: " + "; ".join(map(str, r["math_steps"])) + ".")
+    return " ".join(parts)
+
+
+app = FastAPI(title="Coverage X-Ray")
+
+
+@app.get("/health")
+def health():
+    return {"ok": True, "agent_id": agent_id(), "prompt_version": prompt_version(), "configured": configured()}
+
+
+@app.get("/api/claims")
+def claims():
+    return CLAIMS
+
+
+@app.get("/api/policy")
+def policy():
+    return {"text": POLICY}
+
+
+@app.post("/api/assess")
+async def api_assess(request: Request):
+    body = await request.json()
+    sid = request.headers.get("X-Prism-Conversation-Id") or body.get("session_id")
+    try:
+        return assess(str(body.get("claim", "")), sid)
+    except Exception as e:
+        log.exception("assess failed")
+        return JSONResponse({"error": f"Assessment failed: {e}"}, status_code=502)
+
+
+@app.post("/api/chat")
+async def api_chat(request: Request):
+    body = await request.json()
+    msgs = body.get("messages") or []
+    claim = ""
+    for m in reversed(msgs):
+        if m.get("role") == "user":
+            c = m.get("content")
+            claim = c if isinstance(c, str) else " ".join(p.get("text", "") for p in c if isinstance(p, dict))
+            break
+    if not claim:
+        claim = str(body.get("message") or body.get("input") or "")
+    sid = request.headers.get("X-Prism-Conversation-Id") or body.get("session_id") or body.get("conversation_id")
+    try:
+        r = assess(claim, sid)
+    except Exception as e:
+        log.exception("chat failed")
+        return JSONResponse({"reply": f"Sorry, the assessment failed: {e}", "error": str(e)}, status_code=502)
+    return {"reply": reply_text(r), "result": r}
+
+
+@app.api_route("/api/speak", methods=["GET", "POST"])
+async def api_speak(request: Request):
+    key = env("ELEVENLABS_API_KEY")
+    if not key:
+        return JSONResponse({"error": "ElevenLabs not configured"}, status_code=503)
+    text = request.query_params.get("text", "")
+    if request.method == "POST":
+        try:
+            text = (await request.json()).get("text", text)
+        except Exception:
+            pass
+    text = (text or "No decision to read.")[:600]
+    async with httpx.AsyncClient(timeout=30) as c:
+        r = await c.post(f"https://api.elevenlabs.io/v1/text-to-speech/{VOICE_ID}",
+                         headers={"xi-api-key": key, "accept": "audio/mpeg"},
+                         json={"text": text, "model_id": "eleven_turbo_v2_5"})
+    if r.status_code >= 300:
+        return JSONResponse({"error": r.text[:300]}, status_code=502)
+    return Response(content=r.content, media_type="audio/mpeg")
+
+
+@app.get("/")
+def index():
+    return FileResponse(ROOT / "static" / "index.html")
