@@ -263,6 +263,10 @@ def fmt_money(x):
 def reply_text(r):
     if r.get("error"):
         return r["error"]
+    if r.get("decision") == "answer":
+        ids = [str(c.get("id")) for c in r.get("clauses") or []]
+        cite = f" (Source: {', '.join(ids)}.)" if ids else ""
+        return f"{r.get('answer') or r.get('reason') or ''}{cite}"
     d = str(r.get("decision", "refer")).replace("_", " ")
     parts = [f"Decision: {d}."]
     if r.get("needs_human") or r.get("decision") == "refer":
