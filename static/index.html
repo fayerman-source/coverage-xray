@@ -226,12 +226,28 @@ $("#go").onclick = async () => {
   catch(e){ render({error: "Request failed: " + e}); }
   finally { $("#go").disabled = false; }
 };
+const SPEAK = {audio: null, url: null, loading: false};
 $("#speak").onclick = async () => {
   if (!last) return;
   const refer = last.needs_human || last.decision === "refer";
   const text = `Draft decision: ${String(last.decision).replace("_"," ")}. ` + (refer ? "No payment authorized. This claim goes to an adjuster. " : `Proposed payment ${money(last.payable)}. `) + (last.reason||"");
-  const r = await fetch("/api/speak", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({text})});
-  if (r.ok){ new Audio(URL.createObjectURL(await r.blob())).play(); }
+  const btn = $("#speak");
+  const label = t => { btn.textContent = t; };
+  if (SPEAK.loading) return;
+  if (SPEAK.audio && !SPEAK.audio.paused) { SPEAK.audio.pause(); SPEAK.audio.currentTime = 0; label("🔊 Read aloud"); return; }
+  if (SPEAK.audio) { SPEAK.audio.pause(); SPEAK.audio = null; }
+  SPEAK.loading = true; btn.disabled = true; label("Loading…");
+  try {
+    const r = await fetch("/api/speak", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({text})});
+    if (!r.ok) { label("🔊 Read aloud"); return; }
+    if (SPEAK.url) URL.revokeObjectURL(SPEAK.url);
+    SPEAK.url = URL.createObjectURL(await r.blob());
+    SPEAK.audio = new Audio(SPEAK.url);
+    SPEAK.audio.onended = () => label("🔊 Read aloud");
+    await SPEAK.audio.play();
+    label("⏹ Stop");
+  } catch (e) { label("🔊 Read aloud"); }
+  finally { SPEAK.loading = false; btn.disabled = false; }
 };
 init();
 </script>
