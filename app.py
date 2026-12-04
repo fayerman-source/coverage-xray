@@ -7,10 +7,12 @@ import logging
 import os
 import re
 import time
+import threading
 import uuid
 from pathlib import Path
 
 import httpx
+from starlette.concurrency import run_in_threadpool
 from fastapi import FastAPI, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
 
@@ -89,7 +91,8 @@ def load_claims():
     for line in (ROOT / "data" / "claims.md").read_text().splitlines():
         m = re.match(r"\|\s*(\d+)\s*\|\s*(.+?)\s*\|\s*(\$[\d,]+)\s*\|\s*$", line)
         if m:
-            claims.append({"id": int(m.group(1)), "text": m.group(2), "amount": money(m.group(3))})
+            text = m.group(2) if "$" in m.group(2) else f"{m.group(2)} Amount claimed: {m.group(3)}."
+            claims.append({"id": int(m.group(1)), "text": text, "amount": money(m.group(3))})
     return claims
 
 
@@ -106,7 +109,15 @@ def claimed_amount(text):
     nums = [money(x) for x in re.findall(r"\$[\d,]+(?:\.\d+)?", text)]
     if prompt_version() == "v1":
         return sum(nums) if nums else None
-    return None  # v2: don't guess a total from scattered figures
+    m = re.search(r"\b(?:est(?:imate[sd]?)?\.?|total|claim(?:ed|ing)?|asking)\s*(?:of|at|is|:)?\s*\$?\s*([\d,.]+)\s*(k|K)?\b", text, re.I)
+    if m:
+        v = float(m.group(1).replace(",", "")) * (1000 if m.group(2) else 1)
+        if v >= 100:
+            return v
+    ks = re.findall(r"\$\s*([\d.]+)\s*[kK]\b", text)
+    if len(nums) + len(ks) == 1:
+        return nums[0] if nums else float(ks[0]) * 1000
+    return None  # don't guess a total from scattered figures
 
 
 def case_id_for(text):
@@ -142,20 +153,38 @@ def parse_json(raw):
     return None
 
 
+GEMINI_MODELS = ["gemini-3.8-flash", "gemini-flash-latest"]  # paid tier; fall back only on overload
+EXHAUSTED = {}
+CALL_INFO = threading.local()
+
+
+class ModelBusy(Exception):
+    pass
+
+
 def call_model(messages):
     from openai import OpenAI
-    client = OpenAI(base_url=MODEL_BASE_URL, api_key=env(MODEL_KEY_VAR), timeout=480)
     if MODEL_PROVIDER == "gemini":
-        models = [MODEL_NAME, "gemini-flash-latest", "gemini-3.5-flash", MODEL_NAME]  # each model has its own free-tier quota; fall back on 503/429
-        for attempt, m in enumerate(models):
+        client = OpenAI(base_url=MODEL_BASE_URL, api_key=env(MODEL_KEY_VAR), timeout=35, max_retries=0)
+        deadline = time.time() + 75  # stay under Cloudflare's 100 s
+        models = [m for m in env("GEMINI_MODELS", ",".join(GEMINI_MODELS)).split(",") if m]
+        last = None
+        for m in models:
+            if EXHAUSTED.get(m, 0) > time.time() or time.time() > deadline:
+                continue
             try:
                 r = client.chat.completions.create(model=m, messages=messages, temperature=0, reasoning_effort="low")
-                break
+                CALL_INFO.model = m
+                return r.choices[0].message.content or ""
             except Exception as e:
-                if attempt == len(models) - 1 or not any(c in str(e) for c in ("503", "429", "UNAVAILABLE")):
+                last, msg = e, str(e)
+                if "PerDay" in msg:
+                    EXHAUSTED[m] = time.time() + 3600  # daily cap hit: skip this model for an hour
+                elif not any(c in msg for c in ("503", "429", "UNAVAILABLE", "timed out", "Timeout")):
                     raise
-                time.sleep(2)
+        raise ModelBusy("The AI model is busy or over its free daily limit right now. Please try again in a minute.") from last
     else:
+        client = OpenAI(base_url=MODEL_BASE_URL, api_key=env(MODEL_KEY_VAR), timeout=85, max_retries=0)
         r = client.chat.completions.create(model=MODEL_NAME, messages=messages, extra_body={"thinking": False})
     return r.choices[0].message.content or ""
 
@@ -169,6 +198,20 @@ def norm(s):
 
 
 POLICY_NORM = norm(POLICY)
+
+
+CLAUSE_ROLES = {"C1": "grant", "C2": "grant", "WB1": "grant", "E0": "exclude", "E1": "exclude", "E2": "exclude",
+                "E3": "exclude", "E4": "exclude", "E5": "exclude", "WB2": "exclude", "D1": "limit", "D2": "limit",
+                "D3": "deductible", "D4": "deductible", "D5": "limit", "L1": "limit", "L4": "limit", "L6": "limit",
+                "L2": "condition", "L3": "condition", "L5": "condition", "WB3": "condition"}
+
+
+def fix_roles(result):
+    for c in result.get("clauses") or []:
+        cid = re.sub(r"[^A-Z0-9]", "", str(c.get("id") or "").upper())
+        if cid in CLAUSE_ROLES:
+            c["role"] = CLAUSE_ROLES[cid]
+    return result
 
 
 def check_quotes(result):
@@ -189,7 +232,10 @@ def check_quotes(result):
 
 # ---------- Tavily ----------
 
-EVENT_WORDS = re.compile(r"storm|hurricane|flood|rain|creek|surge|wind", re.I)
+EVENT_WORDS = re.compile(r"storm|hurricane|flood|rain|creek|surge|wind|hail|tornado|lightning|thunderstorm|blizzard|freeze", re.I)
+WEATHER_DOMAINS = ["weather.gov", "noaa.gov", "spc.noaa.gov", "nhc.noaa.gov", "ncei.noaa.gov", "apnews.com", "reuters.com",
+                   "nytimes.com", "ny1.com", "nbcnewyork.com", "abc7ny.com", "pix11.com", "silive.com", "weather.com"]
+MONTHS = {m: i for i, m in enumerate(["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"], 1)}
 
 
 def tavily_evidence(claim):
@@ -199,12 +245,20 @@ def tavily_evidence(claim):
     # Build the query from public facts only (date, event type, area), never the claim narrative.
     date = re.search(r"\b(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\.? \d{1,2}\b", claim)
     events = sorted({w.lower() for w in EVENT_WORDS.findall(claim)})
-    named = re.search(r"\b(?:Hurricane|Tropical Storm|Superstorm) [A-Z][a-z]+", claim)
-    parts = [named.group(0) if named else "", " ".join(events), date.group(0) + " 2026" if date else "", "Brooklyn New York weather report"]
+    named = re.search(r"\b(?:Hurricane|Tropical Storm|Superstorm) (?!Demo\b)[A-Z][a-z]+", claim)
+    parts = [named.group(0) if named else "", " ".join(events), date.group(0) + " 2026" if date else "", "Brooklyn New York storm report"]
     q = " ".join(p for p in parts if p)
+    body = {"query": q, "max_results": 3, "include_domains": WEATHER_DOMAINS}
+    if date:
+        import datetime as _dt
+        try:
+            d = _dt.date(2026, MONTHS[date.group(1).lower()[:3]], int(re.search(r"\d+", date.group(0)).group(0)))
+            body["start_date"], body["end_date"] = str(d - _dt.timedelta(days=3)), str(d + _dt.timedelta(days=3))
+        except Exception:
+            pass
     try:
         r = httpx.post("https://api.tavily.com/search",
-                       json={"query": q, "max_results": 3},
+                       json=body,
                        headers={"Authorization": f"Bearer {key}"}, timeout=8)
         r.raise_for_status()
         return [{"title": x.get("title"), "url": x.get("url"), "query": q} for x in r.json().get("results", [])[:3]]
@@ -320,7 +374,7 @@ def compute_payout(result, steps, claim=""):
         result["reason"] = (result.get("reason") or "") + " Covered wind damage and excluded flood or surge came from the same event; E0 could reach both, so an adjuster must decide."
     if covered is None:
         return result
-    roles = {str(c.get("role")) for c in result.get("clauses") or []}
+    roles = {CLAUSE_ROLES.get(re.sub(r"[^A-Z0-9]", "", str(c.get("id") or "").upper()), str(c.get("role"))) for c in result.get("clauses") or []}
     if covered > 0 and "grant" not in roles:
         steps.append({"name": "no_grant_guard", "note": "no granting clause cited; nothing payable"})
         result["decision"], covered = "denied", 0.0
@@ -339,6 +393,92 @@ def compute_payout(result, steps, claim=""):
     else:
         result["payable"] = payout
     steps.append({"name": "payout_math", "covered": covered, "limit": limit, "deductible": ded, "payout": payout})
+    return result
+
+
+SOFT_FACT = re.compile(r"(estimat\w*|approx\w*|~\s*\d|\bonly noticed\b|\bjust noticed\b|\bdisput\w*|\bdisagree\w*|\binsu?r?e?d says\b|\binsd\b|\bnot sure\b|\bunknown\b|\bunclear\b|\bmaybe\b|\bpossibly\b)", re.I)
+DURATION = re.compile(r"\b\d+\s*(?:\+\s*)?(days?|weeks?|wks?|months?|mos?|years?|yrs?)\b", re.I)
+FACT_QUESTIONS = {
+    "E3": ["How long did the water leak before it was found, and what shows it (plumber or inspection report, photos, dates)?",
+           "When did the insured first notice damage, and does anything contradict that?"],
+    "E4": ["Is the damage from age, wear or rot, or from a sudden event? Is there an inspection report?"],
+    "E5": ["Did the mold follow a covered water loss? If so, L1 pays up to $5,000."],
+    "L3": ["When was the loss discovered and when was it reported? Did any delay prejudice the insurer?"],
+}
+
+
+def _ids(result, role=None):
+    out = []
+    for c in result.get("clauses") or []:
+        cid = re.sub(r"[^A-Z0-9]", "", str(c.get("id") or "").upper())
+        if role is None or CLAUSE_ROLES.get(cid) == role:
+            out.append(cid)
+    return out
+
+
+def _refer(result, steps, why, questions, estimate=None):
+    result["decision"], result["needs_human"], result["payable"] = "refer", True, None
+    if estimate is not None:
+        result["conditional_estimate"] = estimate
+    result["facts_to_confirm"] = list(dict.fromkeys((result.get("facts_to_confirm") or []) + questions))
+    if estimate is not None and (result.get("math_steps") or [""])[0].startswith("Covered amount: $0"):
+        result["math_steps"] = [f"Reference figure if the adjuster finds it covered: ${estimate:,.0f} (claimed amount less deductible)"]
+    result["reason"] = (str(result.get("reason") or "") + " " + why).strip()
+    steps.append({"name": "adjuster_rule", "why": why})
+
+
+def adjuster_rules(result, steps, claim):
+    if result.get("decision") == "answer":
+        return result
+    text = claim or ""
+    stated = claimed_amount(text)
+    ded = 8000.0 if re.search(r"\bhurricane\b", text, re.I) else 1000.0
+    # 1. Never deny on a fact that is estimated, disputed or missing.
+    if result.get("decision") == "denied":
+        result["needs_human"] = True
+        soft = [x for x in _ids(result) if x in FACT_QUESTIONS]
+        missing = "E3" in soft and not DURATION.search(text)
+        if soft and (SOFT_FACT.search(text) or missing):
+            qs = [q for x in soft for q in FACT_QUESTIONS[x]]
+            if re.search(r"\b(leak|pipe|plumb|bath|shower|ceiling)\b", text, re.I):
+                qs.append("If the leak is a covered plumbing discharge (C2), include the cost to tear out and reach the leak.")
+            _refer(result, steps, "The exclusion turns on facts that are estimated, disputed or not yet documented, so this needs an adjuster's decision, not a denial.",
+                   qs, max(0.0, stated - ded) if stated else None)
+    # 2. Old roof, wind or hail: actual cash value under L6, and wear and tear (E4) to rule out.
+    age = re.search(r"roof[^.;]{0,40}?(\d{1,2})\s*(?:-|\s)?(?:yrs?|years?)(?:\s*old)?|(\d{1,2})[- ](?:yr|year)[- ]old roof", text, re.I)
+    years = int(next(g for g in age.groups() if g)) if age else None
+    if years and years > 15 and re.search(r"\b(hail|wind|storm)\b", text, re.I) and result.get("decision") in ("covered", "partly_covered", "refer"):
+        _refer(result, steps, f"The roof is {years} years old: L6 settles it at actual cash value, so depreciation must be set, and wear and tear (E4) ruled out.",
+               ["Roof age and condition before the storm (inspection, photos)?", "Depreciation to apply for actual cash value under L6?",
+                "Do weather records confirm hail or high wind at the address on that date?"],
+               max(0.0, stated - ded) if stated else result.get("payable"))
+        result["conditional_estimate_note"] = "replacement cost less deductible, before depreciation"
+    # 3. Theft: jewelry special limit (L4) and proof of loss (L5).
+    if re.search(r"\b(theft|stolen|burglar\w*|break-?in|robbed)\b", text, re.I) and result.get("decision") in ("covered", "partly_covered", "refer"):
+        jm = re.search(r"\b(?:jewel\w*|watch\w*|furs?)\b[^$.;]{0,40}\$([\d,]+)", text, re.I) or re.search(r"\$([\d,]+)\s*(?:of|in|worth of)?\s*(?:jewel\w*|watch\w*)", text, re.I)
+        if jm and stated:
+            j = float(jm.group(1).replace(",", ""))
+            covered = stated - j + min(j, 1500.0)
+            steps.append({"name": "l4_jewelry_limit", "jewelry": j, "covered": covered})
+            est = max(0.0, covered - ded)
+            if j > 1500:
+                result["decision"] = "partly_covered"
+                result["reason"] = (str(result.get("reason") or "") + f" Jewelry is limited to $1,500 per theft (L4); ${j:,.0f} was claimed.").strip()
+            result["math_steps"] = [f"Claimed: ${stated:,.0f}", f"Jewelry limited to $1,500 (L4): ${covered:,.0f}", f"Subtract deductible ${ded:,.0f}: ${est:,.0f}"]
+            if result.get("needs_human") or result.get("decision") == "refer":
+                result["conditional_estimate"] = est
+            else:
+                result["payable"] = est
+        docs_missing = re.search(r"\bno (?:receipts?|proof|documentation|photos?|appraisals?)\b|\bwithout (?:receipts?|proof)\b", text, re.I)
+        no_police = not re.search(r"\bpolice\b", text, re.I)
+        if docs_missing or no_police:
+            qs = []
+            if no_police:
+                qs.append("Was the theft reported to the police (report number)? Required by L5.")
+            if docs_missing:
+                qs.append("What proof of ownership and value exists for the stolen items (receipts, appraisals, photos, card statements)? Required by L5.")
+            est = result.get("payable") if result.get("payable") else result.get("conditional_estimate")
+            _refer(result, steps, "Proof of loss required by L5 is missing, so an adjuster must confirm it before any amount is recommended.", qs, est)
     return result
 
 
@@ -377,8 +517,9 @@ def assess(claim, session_id=None):
     if "payable" not in result and "recommended_amount" in result:
         result["payable"] = result.get("recommended_amount")
     steps.append({"name": "clause_lookup", "clauses": [c.get("id") for c in result.get("clauses") or []]})
-    result = check_quotes(result)
+    result = check_quotes(fix_roles(result))
     result = compute_payout(result, steps, claim)
+    result = adjuster_rules(result, steps, claim)
     result = guard_answer(result, steps)
     steps.append({"name": "quote_check", **result["quote_check"]})
     if result.get("needs_human") or result.get("decision") == "refer":
@@ -390,6 +531,7 @@ def assess(claim, session_id=None):
     result["agent_id"] = agent_id()
     result["prompt_version"] = prompt_version()
     result["latency_ms"] = latency
+    result["model"] = getattr(CALL_INFO, "model", MODEL_NAME)
     result["case_id"] = case_id
     steps.append({"name": "raw_model_output", "text": (raw or "")[:1500]})
     result["trace"] = send_trace(messages, reply_text(result), latency, session_id, case_id, steps)
@@ -410,7 +552,7 @@ def reply_text(r):
         ids = [str(c.get("id")) for c in r.get("clauses") or []]
         cite = f" (Source: {', '.join(ids)}.)" if ids else ""
         return f"{r.get('answer') or r.get('reason') or ''}{cite}"
-    label = {"covered": "likely covered", "partly_covered": "likely partly covered", "denied": "likely not covered",
+    label = {"covered": "likely covered", "partly_covered": "likely partly covered", "denied": "likely excluded",
              "refer": "needs an adjuster's decision"}.get(str(r.get("decision")), str(r.get("decision", "refer")).replace("_", " "))
     parts = [f"Draft coverage assessment for the adjuster (not a payment authorization): {label}."]
     if r.get("needs_human") or r.get("decision") == "refer":
@@ -423,6 +565,8 @@ def reply_text(r):
         parts.append("No amount is recommended; the adjuster decides.")
     if r.get("reason"):
         parts.append(str(r["reason"]))
+    if r.get("facts_to_confirm"):
+        parts.append("Facts to confirm: " + " ".join(f"({i}) {q}" for i, q in enumerate(r["facts_to_confirm"], 1)))
     ids = [f"{c.get('id')} ({c.get('role')})" for c in r.get("clauses") or []]
     if ids:
         parts.append("Clauses: " + ", ".join(ids) + ".")
@@ -454,10 +598,12 @@ async def api_assess(request: Request):
     body = await request.json()
     sid = request.headers.get("X-Prism-Conversation-Id") or body.get("session_id")
     try:
-        return assess(str(body.get("claim", "")), sid)
-    except Exception as e:
+        return await run_in_threadpool(assess, str(body.get("claim", "")), sid)
+    except ModelBusy as e:
+        return JSONResponse({"error": str(e)}, status_code=503)
+    except Exception:
         log.exception("assess failed")
-        return JSONResponse({"error": f"Assessment failed: {e}"}, status_code=502)
+        return JSONResponse({"error": "Sorry, the assessment could not be completed. Please try again."}, status_code=502)
 
 
 @app.post("/api/chat")
@@ -474,10 +620,12 @@ async def api_chat(request: Request):
         claim = str(body.get("message") or body.get("input") or "")
     sid = request.headers.get("X-Prism-Conversation-Id") or body.get("session_id") or body.get("conversation_id")
     try:
-        r = assess(claim, sid)
-    except Exception as e:
+        r = await run_in_threadpool(assess, claim, sid)
+    except ModelBusy as e:
+        return JSONResponse({"reply": str(e), "error": "model_busy"}, status_code=503)
+    except Exception:
         log.exception("chat failed")
-        return JSONResponse({"reply": f"Sorry, the assessment failed: {e}", "error": str(e)}, status_code=502)
+        return JSONResponse({"reply": "Sorry, the assessment could not be completed. Please try again.", "error": "failed"}, status_code=502)
     return {"reply": reply_text(r), "result": r}
 
 
