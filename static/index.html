@@ -92,6 +92,15 @@
   #claim{field-sizing:content;min-height:44px;max-height:120px;box-sizing:border-box}
   a.source small{white-space:nowrap}
   .poltoggle{display:none}
+
+  /* Desktop and tablet: one compact 40px row of controls; the claim box opens up while you type */
+  @media (min-width: 761px){
+    .bar{align-items:center;padding:10px 22px;gap:8px}
+    #pick,#go,#speak{height:40px;min-height:40px;padding:0 14px}
+    #claim{field-sizing:fixed;height:40px;min-height:40px;max-height:40px;padding:9px 11px;line-height:20px;overflow:hidden;resize:none;white-space:nowrap}
+    #claim:focus{field-sizing:content;height:auto;max-height:140px;overflow:auto;white-space:pre-wrap}
+    main{height:calc(100vh - 150px)}
+  }
   .wf .adj{font-weight:800;color:var(--accent)}
 
   /* Phones and small tablets: one column, decision first */
