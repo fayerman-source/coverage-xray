@@ -79,6 +79,15 @@
   .cl.lit{animation:clause-pulse 480ms ease-out}
   @keyframes clause-pulse{35%{box-shadow:inset 0 0 0 1px currentColor}}
   @media(prefers-reduced-motion:reduce){.cl.lit{animation:none}.wf .fill{transition:none}}
+
+  /* UI review fixes */
+  :root{color-scheme:dark}
+  .bar{align-items:stretch}
+  #pick,#go,#speak{height:auto;min-height:44px;box-sizing:border-box}
+  #go{border:1px solid transparent}
+  #pick{flex:0 1 320px;text-overflow:ellipsis}
+  #claim{field-sizing:content;min-height:44px;max-height:120px;box-sizing:border-box}
+  a.source small{white-space:nowrap}
 </style>
 </head>
 <body>
@@ -190,7 +199,7 @@ function render(r){
   const wf = isAnswer ? "" : waterfall(r, refer);
   const chips = (r.clauses||[]).map(c => { const role = c.verified===false ? "unverified" : (c.role||"grant"); const id = String(c.id||"").toUpperCase().replace(/[^A-Z0-9]/g,"");
       return `<span class="chip ${role}" data-id="${id}" title="${esc(c.quote)}">${esc(id)} · ${role}</span>`; }).join("");
-  const steps = (r.math_steps||[]).map(s => `<li>${esc(s)}</li>`).join("");
+  const steps = (r.math_steps||[]).map(s => `<li>${esc(String(s).replace(/^\s*(step\s*\d+\s*[:.)-]|\d+\s*[.)])\s*/i, ""))}</li>`).join("");
   const ev = (r.evidence || []).filter(e => /^https?:\/\//i.test(e.url)).map(e =>
     `<a class="source" href="${esc(e.url)}" target="_blank" rel="noopener noreferrer"><small>Public source</small> ${esc(e.title || e.url)}</a>`).join("");
   out.innerHTML = `<h2>${isAnswer ? "Policy answer" : "Draft coverage call"}</h2>${head}${wf}${checks(r,refer)}
