@@ -177,13 +177,18 @@ def tavily_evidence(claim):
     key = env("TAVILY_API_KEY")
     if not key or not EVENT_WORDS.search(claim):
         return []
-    q = "weather event flood storm surge hurricane report: " + claim[:300]
+    # Build the query from public facts only (date, event type, area), never the claim narrative.
+    date = re.search(r"\b(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\.? \d{1,2}\b", claim)
+    events = sorted({w.lower() for w in EVENT_WORDS.findall(claim)})
+    named = re.search(r"\b(?:Hurricane|Tropical Storm|Superstorm) [A-Z][a-z]+", claim)
+    parts = [named.group(0) if named else "", " ".join(events), date.group(0) + " 2026" if date else "", "Brooklyn New York weather report"]
+    q = " ".join(p for p in parts if p)
     try:
         r = httpx.post("https://api.tavily.com/search",
                        json={"query": q, "max_results": 3},
                        headers={"Authorization": f"Bearer {key}"}, timeout=8)
         r.raise_for_status()
-        return [{"title": x.get("title"), "url": x.get("url")} for x in r.json().get("results", [])[:3]]
+        return [{"title": x.get("title"), "url": x.get("url"), "query": q} for x in r.json().get("results", [])[:3]]
     except Exception as e:
         log.warning("tavily failed: %s", e)
         return []
@@ -273,11 +278,21 @@ def compute_payout(result, steps):
     steps.append({"name": "payout_math", "covered": covered, "limit": limit, "deductible": ded, "payout": payout})
     return result
 
+
+CLAIM_WORDS = re.compile(r"\b(burst|leak|flood|damage|damaged|destroyed|collapsed|backed up|fire|stolen|theft|tore|claim(?:ed)? amount|assess)\b", re.I)
+
+
+def looks_like_question(text):
+    t = text.strip()
+    return t.endswith("?") and len(t) < 300 and not CLAIM_WORDS.search(t)
+
 def assess(claim, session_id=None):
     session_id = session_id or str(uuid.uuid4())
     case_id = case_id_for(claim)
     amount = claimed_amount(claim)
     user_msg = claim if amount is None or "claimed amount" in claim.lower() else f"{claim}\nClaimed amount: ${amount:,.0f}"
+    if prompt_version() != "v1" and looks_like_question(claim):
+        user_msg = "This is a QUESTION, not a claim. Do not make a claim decision; return decision \"answer\".\n\n" + user_msg
     messages = [{"role": "system", "content": system_prompt()}, {"role": "user", "content": user_msg}]
     steps = []
     if not configured()["model"]:

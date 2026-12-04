@@ -65,6 +65,29 @@
   .legend{display:flex;gap:12px;font-size:12px;color:var(--muted);margin-bottom:8px}
   .legend span::before{content:"";display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:5px;vertical-align:-1px;background:var(--c)}
   .err{color:var(--exclude);font-weight:700}
+
+  .wf .fill{transition:width 450ms ease-out}
+  .wf .conditional{background:repeating-linear-gradient(135deg,#a2adbf 0 4px,#616c82 4px 8px)}
+  .wf small{display:block;color:var(--muted)}
+  .answer{font-size:20px;margin:8px 0 14px}
+  .checks{padding:10px 14px;background:var(--panel2);border-left:3px solid var(--accent);border-radius:5px}
+  .checks ul{list-style:none;padding:0;margin:0}
+  .checks .prism{border-top:1px solid var(--line);margin-top:7px;padding-top:7px;font-size:13px}
+  .source{display:inline-flex;gap:6px;align-items:baseline;padding:4px 10px;border:1px solid var(--line);border-radius:12px;text-decoration:none}
+  .source:hover{text-decoration:underline}
+  .source small{color:var(--muted)}
+  .cl.lit{animation:clause-pulse 480ms ease-out}
+  @keyframes clause-pulse{35%{box-shadow:inset 0 0 0 1px currentColor}}
+  @media(prefers-reduced-motion:reduce){.cl.lit{animation:none}.wf .fill{transition:none}}
+
+  /* UI review fixes */
+  :root{color-scheme:dark}
+  .bar{align-items:stretch}
+  #pick,#go,#speak{height:auto;min-height:44px;box-sizing:border-box}
+  #go{border:1px solid transparent}
+  #pick{flex:0 1 320px;text-overflow:ellipsis}
+  #claim{field-sizing:content;min-height:44px;max-height:120px;box-sizing:border-box}
+  a.source small{white-space:nowrap}
 </style>
 </head>
 <body>
@@ -84,6 +107,7 @@
 </main>
 <footer><span id="f-agent">agent: …</span><span id="f-ver">prompt: …</span><span id="f-trace">trace: …</span><span id="f-cfg"></span></footer>
 <script>
+const RETEST_RESULT = "pending";
 const $ = s => document.querySelector(s);
 const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
 const money = x => (x===null||x===undefined||isNaN(+x)) ? "—" : "$" + Math.round(+x).toLocaleString();
@@ -117,7 +141,7 @@ function paint(clauses){
     const id = String(c.id||"").toUpperCase().replace(/[^A-Z0-9]/g,"");
     const d = document.querySelector(`.cl[data-id="${id}"]`); if (!d) continue;
     const role = c.verified === false ? "unverified" : (c.role || "grant");
-    d.classList.add(role);
+    d.classList.add(role, "lit");
     const color = {grant:"var(--grant)",limit:"var(--limit)",condition:"var(--limit)",exclude:"var(--exclude)",unverified:"var(--unverified)"}[role];
     d.insertAdjacentHTML("afterbegin", `<span class="roletag" style="color:${color};border:1px solid ${color}">${role}</span>`);
   }
@@ -128,36 +152,63 @@ function flash(id){
   d.scrollIntoView({behavior:"smooth", block:"center"}); d.classList.add("flash"); setTimeout(()=>d.classList.remove("flash"), 1400);
 }
 
+function waterfall(r, refer){
+  const amount = value => value == null || value === "" || !Number.isFinite(Number(value)) ? null : Math.max(0, Number(value));
+  const covered = amount(r.covered_amount);
+  const claimed = amount(r.claimed) ?? covered;
+  if (!claimed) return "";
+  const limit = amount(r.limit);
+  const capped = covered == null ? null : Math.min(covered, limit ?? covered);
+  const pct = value => Math.max(0, Math.min(100, 100 * value / claimed));
+  const rows = [];
+  function row(label, value, offset, color, deduction = false, conditional = false){
+    if (!value) return;
+    rows.push(`<div class="row"><span>${label}${conditional ? "<small>No payment authorized</small>" : ""}</span><div class="track"><div class="fill${conditional ? " conditional" : ""}" style="margin-left:${pct(offset)}%;width:0;${conditional ? "" : "background:var(--"+color+")"}" data-w="${pct(value)}"></div></div><span class="amt">${deduction ? "−" : ""}${money(value)}</span></div>`);
+  }
+  row("Claimed", claimed, 0, "accent");
+  if (covered != null) {
+    row("Excluded", Math.max(0, claimed - covered), covered, "exclude", true);
+    row("Over the limit", covered - capped, capped, "limit", true);
+    const deductible = Math.min(capped, amount(r.deductible) ?? 0);
+    row("Deductible", deductible, capped - deductible, "limit", true);
+  }
+  row(refer ? "Conditional estimate" : "Payable", amount(refer ? r.conditional_estimate : r.payable), 0, "grant", false, refer);
+  return `<div class="wf sec"><h4>Money</h4>${rows.join("")}</div>`;
+}
+
+function checks(r, refer){
+  const checked = r.quote_check?.checked ?? 0;
+  const failed = r.quote_check?.unverified?.length ?? 0;
+  const icon = checked && !failed ? '<span class="ok">✓</span>' : '<span class="bad">✕</span>';
+  const math = r.covered_amount != null && r.decision !== "answer" ? '<li><span class="ok">✓</span> Math done in code</li>' : "";
+  return `<section class="sec checks"><h4>Checks on this answer</h4><ul><li>${icon} Quotes verified: ${Math.max(0,checked-failed)} of ${checked}</li>${math}${refer ? "<li>Sent to a human</li>" : ""}</ul><div class="prism">PRISM Test your AI: v1 baseline 5 of 49 handled well → v2 re-test: <span id="retest">${esc(RETEST_RESULT)}</span></div></section>`;
+}
+
 function render(r){
   last = r;
   const out = $("#out");
   if (r.error){ out.innerHTML = `<h2>Draft coverage call</h2><p class="err">${esc(r.error)}</p>`; return; }
   const dec = String(r.decision||"refer"); const refer = r.needs_human || dec === "refer";
-  const claimed = r.claimed ?? null;
-  const paid = refer ? (r.conditional_estimate ?? null) : (r.payable ?? 0);
-  let head = `<span class="badge b-${esc(dec)}">${esc(dec.replace("_"," "))}</span>`;
-  head += refer ? `<div class="noauth">No payment authorized — sent to adjuster${r.conditional_estimate!=null?`<div class="pay">${money(r.conditional_estimate)}<small>conditional estimate for the adjuster</small></div>`:""}</div>`
-                : `<div class="pay">${money(r.payable)}<small>proposed payable</small></div>`;
-  let wf = "";
-  if (claimed){
-    const pct = v => Math.max(0, Math.min(100, (+v / claimed) * 100));
-    const reduced = paid==null ? claimed : Math.max(0, claimed - paid);
-    wf = `<div class="wf"><h4 style="margin:0 0 6px;font-size:12px;text-transform:uppercase;letter-spacing:1.2px;color:var(--muted)">Money</h4>
-      <div class="row"><span>Claimed</span><div class="track"><div class="fill" style="width:0;background:var(--accent)" data-w="100"></div></div><span class="amt">${money(claimed)}</span></div>
-      <div class="row"><span>Not paid</span><div class="track"><div class="fill" style="width:0;background:var(--exclude)" data-w="${pct(reduced)}"></div></div><span class="amt">−${money(reduced)}</span></div>
-      <div class="row"><span>${refer?"Conditional":"Payable"}</span><div class="track"><div class="fill" style="width:0;background:${refer?'var(--limit)':'var(--grant)'}" data-w="${pct(paid||0)}"></div></div><span class="amt">${money(paid)}</span></div></div>`;
+  const isAnswer = dec === "answer";
+  let head = isAnswer ? `<p class="answer">${esc(r.answer || r.reason)}</p>` : `<span class="badge b-${esc(dec)}">${esc(dec.replace("_"," "))}</span>`;
+  if (!isAnswer) {
+    head += refer ? `<div class="noauth">No payment authorized — sent to adjuster</div>` : "";
+    const total = refer ? r.conditional_estimate : r.payable;
+    if (total != null) head += `<div class="pay">${money(total)}<small>${refer ? "conditional estimate for the adjuster" : "proposed payable"}</small></div>`;
   }
+  const wf = isAnswer ? "" : waterfall(r, refer);
   const chips = (r.clauses||[]).map(c => { const role = c.verified===false ? "unverified" : (c.role||"grant"); const id = String(c.id||"").toUpperCase().replace(/[^A-Z0-9]/g,"");
       return `<span class="chip ${role}" data-id="${id}" title="${esc(c.quote)}">${esc(id)} · ${role}</span>`; }).join("");
-  const steps = (r.math_steps||[]).map(s => `<li>${esc(s)}</li>`).join("");
-  const ev = (r.evidence||[]).map(e => `<li><a href="${esc(e.url)}" target="_blank" rel="noopener">${esc(e.title||e.url)}</a></li>`).join("");
-  out.innerHTML = `<h2>Draft coverage call</h2>${head}${wf}
+  const steps = (r.math_steps||[]).map(s => `<li>${esc(String(s).replace(/^\s*(step\s*\d+\s*[:.)-]|\d+\s*[.)])\s*/i, ""))}</li>`).join("");
+  const ev = (r.evidence || []).filter(e => /^https?:\/\//i.test(e.url)).map(e =>
+    `<a class="source" href="${esc(e.url)}" target="_blank" rel="noopener noreferrer"><small>Public source</small> ${esc(e.title || e.url)}</a>`).join("");
+  out.innerHTML = `<h2>${isAnswer ? "Policy answer" : "Draft coverage call"}</h2>${head}${wf}${checks(r,refer)}
     <div class="sec"><h4>Clauses relied on (click to see in the policy)</h4><div class="chips">${chips||'<span class="tag">none cited</span>'}</div></div>
-    ${steps?`<div class="sec"><h4>Math</h4><ol>${steps}</ol></div>`:""}
+    ${steps && !isAnswer?`<div class="sec"><h4>Math</h4><ol>${steps}</ol></div>`:""}
     <div class="sec"><h4>Why</h4><div class="reason">${esc(r.reason)}</div></div>
-    ${ev?`<div class="sec"><h4>Public evidence (Tavily)</h4><ul>${ev}</ul></div>`:""}
+    ${ev?`<div class="sec"><h4>Public evidence (Tavily)</h4><div class="chips">${ev}</div></div>`:""}
     ${r.raw?`<div class="sec"><h4>Raw model output</h4><pre style="white-space:pre-wrap;font-size:12px">${esc(r.raw)}</pre></div>`:""}`;
-  requestAnimationFrame(()=>document.querySelectorAll(".fill").forEach(f=>f.style.width=f.dataset.w+"%"));
+  requestAnimationFrame(()=>requestAnimationFrame(()=>out.querySelectorAll(".fill").forEach(f=>f.style.width=f.dataset.w+"%")));
   out.querySelectorAll(".chip").forEach(c => c.onclick = () => flash(c.dataset.id));
   paint(r.clauses);
   const t = r.trace||{};
