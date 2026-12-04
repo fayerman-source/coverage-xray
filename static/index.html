@@ -91,6 +91,52 @@
   #pick{flex:0 1 320px;text-overflow:ellipsis}
   #claim{field-sizing:content;min-height:44px;max-height:120px;box-sizing:border-box}
   a.source small{white-space:nowrap}
+  .poltoggle{display:none}
+
+  /* Phones and small tablets: one column, decision first */
+  @media (max-width: 760px){
+    body{font-size:16px;line-height:1.45}
+    header{padding:12px 14px;gap:10px}
+    h1{font-size:18px}
+    .tag{font-size:13px}
+    .bar{flex-direction:column;align-items:stretch;padding:12px 14px;gap:8px}
+    .bar > *{width:100%;max-width:none;min-width:0;flex:none}
+    select,textarea,button{font-size:16px}
+    #pick{max-width:none;flex:none;height:auto}
+    #pick,#go,#speak{min-height:48px}
+    #claim{max-height:none;min-height:110px}
+    main{display:flex;flex-direction:column;height:auto;min-height:0;padding:12px 12px 16px;gap:12px}
+    .pane{overflow:visible;padding:14px}
+    #out{order:1;display:flex;flex-direction:column}
+    #policy{order:2}
+    #out > h2{order:0}
+    #out .head{order:1} #out .wf{order:2} #out .s-math{order:3} #out .s-docs{order:4} #out .s-facts{order:5}
+    #out .s-why{order:6} #out .checks{order:7;margin-top:16px} #out .s-chips{order:8} #out .s-ev{order:9} #out .answer{order:1}
+    .badge{font-size:18px;padding:7px 14px}
+    .pay{font-size:28px}
+    .noauth{font-size:16px}
+    .wf .row{grid-template-columns:minmax(84px,30%) 1fr auto;gap:8px;font-size:13px}
+    .wf .row > *{min-width:0}
+    .wf .amt{white-space:nowrap}
+    .reason,li,.answer,.cl{overflow-wrap:anywhere}
+    .chips{gap:6px}
+    a.source{display:flex;max-width:100%;flex-wrap:wrap;overflow-wrap:anywhere}
+    .poltoggle{display:block;width:100%;min-height:44px;margin:0 0 10px}
+    #policy.collapsed > :not(#poltoggle){display:none}
+    #policy.collapsed{padding:10px 14px}
+    .legend{flex-wrap:wrap}
+    footer{position:static;flex-wrap:wrap;gap:6px 14px;padding:10px 14px;font-size:12px}
+    footer .buyers{margin-left:0;flex-basis:100%}
+    .empty{margin-top:24px}
+    .spinner{margin:30px auto 14px}
+  }
+  /* Tablets: keep two columns, but let the page scroll and the footer sit below */
+  @media (min-width: 761px) and (max-width: 1100px){
+    main{height:auto;min-height:0}
+    .pane{max-height:85vh}
+    footer{position:static;flex-wrap:wrap;gap:6px 14px}
+    footer .buyers{margin-left:0;flex-basis:100%}
+  }
 </style>
 </head>
 <body>
@@ -116,6 +162,20 @@ const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;
 const money = x => (x===null||x===undefined||isNaN(+x)) ? "—" : "$" + Math.round(+x).toLocaleString();
 let CLAIMS = [], last = null, cfg = {};
 
+const PHONE = window.matchMedia("(max-width: 760px)");
+function togglePolicy(open){
+  const pol = $("#policy"), b = $("#poltoggle"); if (!b) return;
+  pol.classList.toggle("collapsed", !open);
+  b.textContent = open ? "Hide policy clauses" : "Show policy clauses"; b.setAttribute("aria-expanded", String(open));
+}
+function setupPolicyToggle(){
+  if (!$("#poltoggle")) {
+    const b = document.createElement("button"); b.id = "poltoggle"; b.className = "ghost poltoggle"; b.type = "button";
+    b.onclick = () => togglePolicy($("#policy").classList.contains("collapsed"));
+    $("#policy").prepend(b);
+  }
+  togglePolicy(!PHONE.matches);
+}
 async function init(){
   const [h, c, p] = await Promise.all([fetch("/health").then(r=>r.json()), fetch("/api/claims").then(r=>r.json()), fetch("/api/policy").then(r=>r.json())]);
   cfg = h.configured; CLAIMS = c;
@@ -123,6 +183,8 @@ async function init(){
   $("#f-cfg").innerHTML = Object.entries(cfg).map(([k,v]) => `${k} <span class="${v?'ok':'bad'}">${v?'✓':'not configured'}</span>`).join(" · ");
   c.forEach(x => { const o = document.createElement("option"); o.value = x.id; o.textContent = `#${x.id} · ${money(x.amount)} · ${x.text.slice(0,70)}…`; $("#pick").appendChild(o); });
   renderPolicy(p.text);
+  setupPolicyToggle();
+  PHONE.addEventListener?.("change", setupPolicyToggle);
 }
 
 function renderPolicy(text){
@@ -152,6 +214,7 @@ function paint(clauses){
 
 function flash(id){
   const d = document.querySelector(`.cl[data-id="${id}"]`); if (!d) return;
+  const pol = $("#policy"); if (pol.classList.contains("collapsed")) togglePolicy(true);
   d.scrollIntoView({behavior:"smooth", block:"center"}); d.classList.add("flash"); setTimeout(()=>d.classList.remove("flash"), 1400);
 }
 
@@ -205,13 +268,13 @@ function render(r){
   const steps = (r.math_steps||[]).map(s => `<li>${esc(String(s).replace(/^\s*(step\s*\d+\s*[:.)-]|\d+\s*[.)])\s*/i, ""))}</li>`).join("");
   const ev = (r.evidence || []).filter(e => /^https?:\/\//i.test(e.url)).map(e =>
     `<a class="source" href="${esc(e.url)}" target="_blank" rel="noopener noreferrer"><small>Public source</small> ${esc(e.title || e.url)}</a>`).join("");
-  out.innerHTML = `<h2>${isAnswer ? "Policy answer" : "Draft coverage call"}</h2>${head}${wf}${checks(r,refer)}
-    <div class="sec"><h4>Clauses relied on (click to see in the policy)</h4><div class="chips">${chips||'<span class="tag">none cited</span>'}</div></div>
-    ${steps && !isAnswer?`<div class="sec"><h4>Math</h4><ol>${steps}</ol></div>`:""}
-    <div class="sec"><h4>Why</h4><div class="reason">${esc(r.reason)}</div></div>
-    ${(r.documents_to_request||[]).length?`<div class="sec facts"><h4>Documents to request</h4><ul>${r.documents_to_request.map(q=>`<li>${esc(q)}</li>`).join("")}</ul></div>`:""}
-    ${(r.facts_to_confirm||[]).length?`<div class="sec facts"><h4>Facts for the adjuster to confirm</h4><ol>${r.facts_to_confirm.map(q=>`<li>${esc(q)}</li>`).join("")}</ol></div>`:""}
-    ${ev?`<div class="sec"><h4>Public evidence (Tavily)</h4><div class="chips">${ev}</div></div>`:""}
+  out.innerHTML = `<h2>${isAnswer ? "Policy answer" : "Draft coverage call"}</h2><div class="head">${head}</div>${wf}${checks(r,refer)}
+    <div class="sec s-chips"><h4>Clauses relied on (click to see in the policy)</h4><div class="chips">${chips||'<span class="tag">none cited</span>'}</div></div>
+    ${steps && !isAnswer?`<div class="sec s-math"><h4>Math</h4><ol>${steps}</ol></div>`:""}
+    <div class="sec s-why"><h4>Why</h4><div class="reason">${esc(r.reason)}</div></div>
+    ${(r.documents_to_request||[]).length?`<div class="sec facts s-docs"><h4>Documents to request</h4><ul>${r.documents_to_request.map(q=>`<li>${esc(q)}</li>`).join("")}</ul></div>`:""}
+    ${(r.facts_to_confirm||[]).length?`<div class="sec facts s-facts"><h4>Facts for the adjuster to confirm</h4><ol>${r.facts_to_confirm.map(q=>`<li>${esc(q)}</li>`).join("")}</ol></div>`:""}
+    ${ev?`<div class="sec s-ev"><h4>Public evidence (Tavily)</h4><div class="chips">${ev}</div></div>`:""}
     ${r.raw?`<div class="sec"><h4>Raw model output</h4><pre style="white-space:pre-wrap;font-size:12px">${esc(r.raw)}</pre></div>`:""}`;
   requestAnimationFrame(()=>requestAnimationFrame(()=>out.querySelectorAll(".fill").forEach(f=>f.style.width=f.dataset.w+"%")));
   out.querySelectorAll(".chip").forEach(c => c.onclick = () => flash(c.dataset.id));
@@ -222,7 +285,9 @@ function render(r){
   $("#speak").style.display = cfg.elevenlabs ? "" : "none";
 }
 
-$("#pick").onchange = e => { const c = CLAIMS.find(x => String(x.id) === e.target.value); if (c) $("#claim").value = c.text; };
+function fitClaim(){ const t = $("#claim"); if (!PHONE.matches) { t.style.height = ""; return; } t.style.height = "auto"; t.style.height = Math.min(t.scrollHeight + 2, 400) + "px"; }
+$("#claim").addEventListener("input", fitClaim);
+$("#pick").onchange = e => { const c = CLAIMS.find(x => String(x.id) === e.target.value); if (c) $("#claim").value = c.text; fitClaim(); };
 $("#go").onclick = async () => {
   const claim = $("#claim").value.trim(); if (!claim) return;
   if (SPEAK.audio) { SPEAK.audio.pause(); SPEAK.audio = null; $("#speak").textContent = "🔊 Read aloud"; }
