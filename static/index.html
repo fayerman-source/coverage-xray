@@ -39,7 +39,9 @@
   .badge{display:inline-block;font-size:26px;font-weight:900;letter-spacing:.5px;padding:8px 18px;border-radius:10px;text-transform:uppercase}
   .b-covered{background:rgba(34,197,94,.18);color:var(--grant);border:1px solid var(--grant)}
   .b-partly_covered{background:rgba(245,158,11,.16);color:var(--limit);border:1px solid var(--limit)}
-  .b-denied{background:rgba(239,68,68,.16);color:var(--exclude);border:1px solid var(--exclude)}
+  .b-denied{background:rgba(245,158,11,.14);color:var(--limit);border:1px solid var(--limit)}
+  .badge{font-size:20px;text-transform:none}
+  .facts li{margin:4px 0}
   .b-refer{background:rgba(96,165,250,.16);color:var(--accent);border:1px solid var(--accent)}
   .pay{font-size:34px;font-weight:900;margin:12px 0 2px;font-variant-numeric:tabular-nums}
   .pay small{display:block;font-size:13px;font-weight:500;color:var(--muted)}
@@ -181,7 +183,7 @@ function checks(r, refer){
   const failed = r.quote_check?.unverified?.length ?? 0;
   const icon = checked && !failed ? '<span class="ok">✓</span>' : '<span class="bad">✕</span>';
   const math = r.covered_amount != null && r.decision !== "answer" ? '<li><span class="ok">✓</span> Math done in code</li>' : "";
-  return `<section class="sec checks"><h4>Checks on this answer</h4><ul><li>${icon} Quotes verified: ${Math.max(0,checked-failed)} of ${checked}</li>${math}${refer ? "<li>Sent to a human</li>" : ""}</ul><div class="prism">PRISM Test your AI: v1 baseline 5 of 49 handled well → v2 re-test: <span id="retest">${esc(RETEST_RESULT)}</span></div></section>`;
+  return `<section class="sec checks"><h4>Checks on this answer</h4><ul><li>${icon} Quotes verified: ${Math.max(0,checked-failed)} of ${checked}</li>${math}${refer ? "<li>Sent to a human</li>" : ""}</ul></section>`;
 }
 
 function render(r){
@@ -190,7 +192,7 @@ function render(r){
   if (r.error){ out.innerHTML = `<h2>Draft coverage call</h2><p class="err">${esc(r.error)}</p>`; return; }
   const dec = String(r.decision||"refer"); const refer = r.needs_human || dec === "refer";
   const isAnswer = dec === "answer";
-  let head = isAnswer ? `<p class="answer">${esc(r.answer || r.reason)}</p>` : `<span class="badge b-${esc(dec)}">${esc(dec.replace("_"," "))}</span>`;
+  let head = isAnswer ? `<p class="answer">${esc(r.answer || r.reason)}</p>` : `<span class="badge b-${esc(dec)}">${esc({covered:"Draft: likely covered",partly_covered:"Draft: likely partly covered",denied:"Draft: likely excluded",refer:"Adjuster decides"}[dec] || dec.replace("_"," "))}</span>`;
   if (!isAnswer) {
     head += refer ? `<div class="noauth">No payment authorized — sent to adjuster</div>` : "";
     const total = refer ? r.conditional_estimate : r.payable;
@@ -206,6 +208,7 @@ function render(r){
     <div class="sec"><h4>Clauses relied on (click to see in the policy)</h4><div class="chips">${chips||'<span class="tag">none cited</span>'}</div></div>
     ${steps && !isAnswer?`<div class="sec"><h4>Math</h4><ol>${steps}</ol></div>`:""}
     <div class="sec"><h4>Why</h4><div class="reason">${esc(r.reason)}</div></div>
+    ${(r.facts_to_confirm||[]).length?`<div class="sec facts"><h4>Facts for the adjuster to confirm</h4><ol>${r.facts_to_confirm.map(q=>`<li>${esc(q)}</li>`).join("")}</ol></div>`:""}
     ${ev?`<div class="sec"><h4>Public evidence (Tavily)</h4><div class="chips">${ev}</div></div>`:""}
     ${r.raw?`<div class="sec"><h4>Raw model output</h4><pre style="white-space:pre-wrap;font-size:12px">${esc(r.raw)}</pre></div>`:""}`;
   requestAnimationFrame(()=>requestAnimationFrame(()=>out.querySelectorAll(".fill").forEach(f=>f.style.width=f.dataset.w+"%")));
@@ -223,7 +226,12 @@ $("#go").onclick = async () => {
   if (SPEAK.audio) { SPEAK.audio.pause(); SPEAK.audio = null; $("#speak").textContent = "🔊 Read aloud"; }
   $("#go").disabled = true; paint([]);
   $("#out").innerHTML = `<h2>Draft coverage call</h2><div class="spinner"></div><div class="empty" style="margin-top:0">Reading the policy… (can take up to a minute)</div>`;
-  try { const r = await fetch("/api/assess", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({claim})}); render(await r.json()); }
+  try {
+    const r = await fetch("/api/assess", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({claim})});
+    const t = await r.text(); let j;
+    try { j = JSON.parse(t); } catch (e) { j = {error: r.status === 524 || r.status === 502 ? "The assessment took too long. Please try again in a minute." : "Sorry, something went wrong. Please try again."}; }
+    render(j);
+  }
   catch(e){ render({error: "Request failed: " + e}); }
   finally { $("#go").disabled = false; }
 };

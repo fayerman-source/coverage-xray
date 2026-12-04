@@ -26,6 +26,9 @@ Every name, number and clause here is invented. It is not any real insurer's for
 - L1. Mold: we pay up to $5,000 for mold that results from a loss covered under this policy.
 - L2. A deductible applies once per occurrence. Where two deductibles could apply to one occurrence, only the larger applies.
 - L3. The insured must give prompt notice. Notice later than 60 days after discovery may void coverage if it prejudices us.
+- L4. Theft of jewelry, watches and furs: we pay up to $1,500 per occurrence.
+- L5. Duties after loss: for theft, notify the police; for any loss, give us an inventory of damaged or stolen property with receipts, bills or other proof of value.
+- L6. Roof surfacing more than 15 years old is settled at actual cash value (replacement cost less depreciation) for wind or hail loss.
 
 ## Endorsement WB-1: Water Backup
 - WB1. E2 is deleted. We cover water that backs up through sewers or drains, up to $10,000 per occurrence.
