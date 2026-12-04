@@ -482,6 +482,44 @@ def adjuster_rules(result, steps, claim):
     return result
 
 
+DOCS = [  # (claim pattern, document to request, pattern meaning it is already provided)
+    (r"\b(leak|pipe|burst|plumb|drain|sewer|backed up|backup|water)\b", "Plumber's invoice or report naming the cause and the date", r"plumber"),
+    (r"\b(sewer|backed up|backup|floor drain)\b", "Report confirming the sewer or drain backup (plumber or city)", r"city report|sewer report"),
+    (r"\b(leak|pipe|burst|water|flood|sewer)\b", "Water mitigation or dry-out invoice", r"mitigation|dry-?out"),
+    (r"\b(fire|smoke)\b", "Fire department report", r"fire department report"),
+    (r"\b(theft|stolen|burglar\w*|break-?in)\b", "Police report number (L5)", r"police report"),
+    (r"\b(theft|stolen|burglar\w*|break-?in)\b", "Receipts, appraisals or photos proving ownership and value (L5)", r"\breceipts? (?:attached|provided)|appraisal"),
+    (r"\b(hail|wind|storm|hurricane|tornado)\b", "Dated weather report for the address (NWS/NOAA)", r"weather report"),
+    (r"\broof\b", "Roof inspection report with the roof's age and condition", r"inspection"),
+    (r"\b(mold|mould)\b", "Mold remediation estimate and lab report", r"lab report"),
+    (r".", "Photos of the damage", r"photos? (?:attached|provided)"),
+    (r".", "Contractor repair estimate, or an inventory of damaged property with proof of value (L5)", r"estimate attached|inventory"),
+]
+
+
+def documents_to_request(claim):
+    out = []
+    for pat, doc, have in DOCS:
+        if re.search(pat, claim, re.I) and not re.search(have, claim, re.I) and doc not in out:
+            out.append(doc)
+    return out[:5]
+
+
+def authority_check(result, steps):
+    limit = float(env("AUTHORITY_LIMIT", "5000") or 5000)
+    amount = result.get("payable") or result.get("conditional_estimate") or 0
+    over = bool(amount) and float(amount) > limit
+    result["authority"] = {"limit": limit, "amount": amount, "exceeded": over}
+    if over:
+        note = f"Above desk authority (${limit:,.0f}): needs supervisor sign-off."
+        if result.get("decision") in ("covered", "partly_covered") and not result.get("needs_human"):
+            result["conditional_estimate"], result["payable"] = result.get("payable"), None
+            result["needs_human"], result["decision"] = True, "refer"
+        result["reason"] = (str(result.get("reason") or "") + " " + note).strip()
+        steps.append({"name": "authority_limit", "limit": limit, "amount": amount})
+    return result
+
+
 CLAIM_WORDS = re.compile(r"\b(burst|leak|flood|damage|damaged|destroyed|collapsed|backed up|fire|stolen|theft|tore|claim(?:ed)? amount|assess)\b", re.I)
 
 
@@ -520,6 +558,9 @@ def assess(claim, session_id=None):
     result = check_quotes(fix_roles(result))
     result = compute_payout(result, steps, claim)
     result = adjuster_rules(result, steps, claim)
+    if result.get("decision") != "answer":
+        result = authority_check(result, steps)
+        result["documents_to_request"] = documents_to_request(claim)
     result = guard_answer(result, steps)
     steps.append({"name": "quote_check", **result["quote_check"]})
     if result.get("needs_human") or result.get("decision") == "refer":
@@ -565,6 +606,8 @@ def reply_text(r):
         parts.append("No amount is recommended; the adjuster decides.")
     if r.get("reason"):
         parts.append(str(r["reason"]))
+    if r.get("documents_to_request"):
+        parts.append("Documents to request: " + "; ".join(r["documents_to_request"]) + ".")
     if r.get("facts_to_confirm"):
         parts.append("Facts to confirm: " + " ".join(f"({i}) {q}" for i, q in enumerate(r["facts_to_confirm"], 1)))
     ids = [f"{c.get('id')} ({c.get('role')})" for c in r.get("clauses") or []]
