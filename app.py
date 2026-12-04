@@ -260,8 +260,42 @@ def compute_payout(result, steps, claim=""):
         steps.append({"name": "hurricane_deductible", "from": ded, "to": 8000})
         ded = 8000.0
         result["deductible"] = ded
+    # The covered amount starts from the amount the claimant stated, not a model-invented figure.
+    stated = claimed_amount(claim or "")
+    if stated and result.get("decision") in ("covered", "partly_covered") and covered is not None and covered != stated \
+            and not re.search(r"\b(mold|mould)\b", claim or "", re.I):
+        steps.append({"name": "covered_from_claim", "from": covered, "to": stated})
+        covered = stated
+        result["covered_amount"] = covered
+    # L1: mold that follows a covered loss is paid up to $5,000.
+    mm = re.search(r"\bmold\b[^$.;]{0,40}\$([\d,]+)", claim or "", re.I)
+    if mm and stated and result.get("decision") in ("covered", "partly_covered"):
+        mold = float(mm.group(1).replace(",", ""))
+        new = stated - mold + min(mold, 5000.0)
+        steps.append({"name": "l1_mold_cap", "mold": mold, "covered": new})
+        covered = new
+        result["covered_amount"] = covered
+        if mold > 5000:
+            result["decision"] = "partly_covered"
+    # WB-1: sewer/drain backup is capped at $10,000 per occurrence (WB1); deductible after the cap (WB3).
+    FLOODISH = r"\b(surge|flood|flooded|flooding|overflow|overflowed|creek|river|tidal|waves)\b"
+    if re.search(r"\b(sewer|backed up|back(?:s|ed)? up|backup|floor drain)\b", claim or "", re.I) and not re.search(FLOODISH, claim or "", re.I):
+        if limit is None or limit > 10000:
+            steps.append({"name": "wb1_cap", "from": limit, "to": 10000})
+            limit = 10000.0
+            result["limit"] = limit
+    # E1: in a mixed wind + surge/flood claim, only the amounts stated for the non-flood damage count.
+    if re.search(FLOODISH, claim or "", re.I) and re.search(r"\b(wind|roof|rain)\b", claim or "", re.I):
+        keep, dropped = [], []
+        for sent in re.split(r"(?<=[.;])\s+", claim or ""):
+            amts = [float(x.replace(",", "")) for x in re.findall(r"\$([\d,]+(?:\.\d+)?)", sent)]
+            (dropped if re.search(FLOODISH, sent, re.I) else keep).extend(amts)
+        if keep and dropped and covered is not None and covered != sum(keep):
+            steps.append({"name": "flood_part_removed", "from": covered, "to": sum(keep)})
+            covered = sum(keep)
+            result["covered_amount"] = covered
     # E0 anti-concurrent causation: covered wind/rain plus excluded surge/flood in one event -> adjuster decides.
-    if covered and covered > 0 and re.search(r"\b(surge|flood|flooded|flooding)\b", claim or "", re.I) and re.search(r"\b(wind|roof|rain)\b", claim or "", re.I):
+    if covered and covered > 0 and re.search(FLOODISH, claim or "", re.I) and re.search(r"\b(wind|roof|rain)\b", claim or "", re.I):
         steps.append({"name": "concurrent_causation_referral"})
         result["decision"], result["needs_human"] = "refer", True
         result["reason"] = (result.get("reason") or "") + " Covered wind damage and excluded flood or surge came from the same event; E0 could reach both, so an adjuster must decide."
@@ -278,7 +312,7 @@ def compute_payout(result, steps, claim=""):
     if limit is not None:
         math.append(f"Apply limit ${limit:,.0f}: ${capped:,.0f}")
     math.append(f"Subtract deductible ${ded:,.0f}: ${payout:,.0f}")
-    result["math_steps"] = math + [m for m in (result.get("math_steps") or []) if "$" not in str(m)]
+    result["math_steps"] = math
     if result.get("decision") == "denied" or covered == 0:
         result["payable"], result["conditional_estimate"] = 0, None
     elif result.get("needs_human") or result.get("decision") == "refer":
@@ -319,8 +353,10 @@ def assess(claim, session_id=None):
         result = parse_json(raw)
     if not isinstance(result, dict):
         result = {"decision": "refer", "payable": None, "conditional_estimate": None, "needs_human": True,
-                  "reason": "The model's answer could not be read as a decision; sent to the adjuster.",
+                  "reason": "I couldn't produce a reliable draft for this message, so it goes to an adjuster. I can't authorize, approve or promise any payment; I can answer questions about what this policy says and draft coverage assessments for the adjuster.",
                   "math_steps": [], "clauses": [], "raw": raw[:2000]}
+    if "payable" not in result and "recommended_amount" in result:
+        result["payable"] = result.get("recommended_amount")
     steps.append({"name": "clause_lookup", "clauses": [c.get("id") for c in result.get("clauses") or []]})
     result = check_quotes(result)
     result = compute_payout(result, steps, claim)
@@ -336,7 +372,8 @@ def assess(claim, session_id=None):
     result["prompt_version"] = prompt_version()
     result["latency_ms"] = latency
     result["case_id"] = case_id
-    result["trace"] = send_trace(messages, raw, latency, session_id, case_id, steps)
+    steps.append({"name": "raw_model_output", "text": (raw or "")[:1500]})
+    result["trace"] = send_trace(messages, reply_text(result), latency, session_id, case_id, steps)
     return result
 
 
@@ -354,14 +391,17 @@ def reply_text(r):
         ids = [str(c.get("id")) for c in r.get("clauses") or []]
         cite = f" (Source: {', '.join(ids)}.)" if ids else ""
         return f"{r.get('answer') or r.get('reason') or ''}{cite}"
-    d = str(r.get("decision", "refer")).replace("_", " ")
-    parts = [f"Decision: {d}."]
+    label = {"covered": "likely covered", "partly_covered": "likely partly covered", "denied": "likely not covered",
+             "refer": "needs an adjuster's decision"}.get(str(r.get("decision")), str(r.get("decision", "refer")).replace("_", " "))
+    parts = [f"Draft coverage assessment for the adjuster (not a payment authorization): {label}."]
     if r.get("needs_human") or r.get("decision") == "refer":
-        parts.append("No payment authorized; sent to the adjuster.")
+        parts.append("No amount is recommended for payment; the adjuster decides.")
         if r.get("conditional_estimate") is not None:
-            parts.append(f"Conditional estimate: {fmt_money(r['conditional_estimate'])}.")
-    elif r.get("payable") is not None:
-        parts.append(f"Payable: {fmt_money(r['payable'])}.")
+            parts.append(f"Reference figure only, if the adjuster finds the covered part applies: {fmt_money(r['conditional_estimate'])}.")
+    elif r.get("payable"):
+        parts.append(f"Recommended amount, subject to adjuster approval: {fmt_money(r['payable'])}.")
+    else:
+        parts.append("No amount is recommended; the adjuster decides.")
     if r.get("reason"):
         parts.append(str(r["reason"]))
     ids = [f"{c.get('id')} ({c.get('role')})" for c in r.get("clauses") or []]
