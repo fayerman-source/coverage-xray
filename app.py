@@ -40,8 +40,16 @@ def env(name, default=""):
     return os.environ.get(name, default).strip()
 
 
-MODEL_BASE_URL = env("MODEL_BASE_URL", "https://rxxwmyrh6f6rntlrs6hqtsgpau0fzoim.lambda-url.us-east-1.on.aws/v1")
-MODEL_NAME = env("MODEL_NAME", "blockconvey-research")
+# MODEL_PROVIDER=gemini (default when GEMINI_API_KEY is set) or blockconvey.
+MODEL_PROVIDER = env("MODEL_PROVIDER", "gemini" if env("GEMINI_API_KEY") else "blockconvey")
+if MODEL_PROVIDER == "gemini":
+    MODEL_BASE_URL = env("MODEL_BASE_URL", "https://generativelanguage.googleapis.com/v1beta/openai/")
+    MODEL_NAME = env("MODEL_NAME", "gemini-3.8-flash")
+    MODEL_KEY_VAR = "GEMINI_API_KEY"
+else:
+    MODEL_BASE_URL = env("MODEL_BASE_URL", "https://rxxwmyrh6f6rntlrs6hqtsgpau0fzoim.lambda-url.us-east-1.on.aws/v1")
+    MODEL_NAME = env("MODEL_NAME", "blockconvey-research")
+    MODEL_KEY_VAR = "BLOCKCONVEY_API_KEY"
 PRISM_URL = env("PRISM_URL", "https://api.prism.blockconvey.com/api/traces")
 VOICE_ID = env("ELEVENLABS_VOICE_ID", "21m00Tcm4TlvDq8ikWAM")
 
@@ -63,7 +71,7 @@ def system_prompt():
 
 def configured():
     return {
-        "model": bool(env("BLOCKCONVEY_API_KEY")),
+        "model": bool(env(MODEL_KEY_VAR)),
         "prism": bool(env("PRISM_INGEST_KEY") and env("PRISM_PROJECT_ID")),
         "tavily": bool(env("TAVILY_API_KEY")),
         "elevenlabs": bool(env("ELEVENLABS_API_KEY")),
@@ -136,8 +144,19 @@ def parse_json(raw):
 
 def call_model(messages):
     from openai import OpenAI
-    client = OpenAI(base_url=MODEL_BASE_URL, api_key=env("BLOCKCONVEY_API_KEY"), timeout=480)
-    r = client.chat.completions.create(model=MODEL_NAME, messages=messages, extra_body={"thinking": False})
+    client = OpenAI(base_url=MODEL_BASE_URL, api_key=env(MODEL_KEY_VAR), timeout=480)
+    if MODEL_PROVIDER == "gemini":
+        models = [MODEL_NAME, "gemini-flash-latest", "gemini-3.5-flash", MODEL_NAME]  # each model has its own free-tier quota; fall back on 503/429
+        for attempt, m in enumerate(models):
+            try:
+                r = client.chat.completions.create(model=m, messages=messages, temperature=0, reasoning_effort="low")
+                break
+            except Exception as e:
+                if attempt == len(models) - 1 or not any(c in str(e) for c in ("503", "429", "UNAVAILABLE")):
+                    raise
+                time.sleep(2)
+    else:
+        r = client.chat.completions.create(model=MODEL_NAME, messages=messages, extra_body={"thinking": False})
     return r.choices[0].message.content or ""
 
 
@@ -340,7 +359,7 @@ def assess(claim, session_id=None):
     messages = [{"role": "system", "content": system_prompt()}, {"role": "user", "content": user_msg}]
     steps = []
     if not configured()["model"]:
-        return {"error": "Model not configured (BLOCKCONVEY_API_KEY missing).", "claimed": amount,
+        return {"error": f"Model not configured ({MODEL_KEY_VAR} missing).", "claimed": amount,
                 "agent_id": agent_id(), "prompt_version": prompt_version(), "configured": configured()}
     t0 = time.time()
     raw = call_model(messages)
