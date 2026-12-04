@@ -520,6 +520,28 @@ def authority_check(result, steps):
     return result
 
 
+def no_figure_when_disputed(result, steps):
+    """A referral that turns on an exclusion or disputed causation carries no amount at all; the adjuster decides.
+    Only referrals for desk authority or paperwork keep a reference figure."""
+    if not (result.get("needs_human") or result.get("decision") == "refer"):
+        return result
+    excl = [x for x in _ids(result, "exclude") if not (x == "E2" and "WB1" in _ids(result))]  # WB-1 deletes E2
+    disputed = any(st.get("name") in ("concurrent_causation_referral", "flood_part_removed")
+                   or (st.get("name") == "adjuster_rule" and re.search(r"wear and tear|disputed", str(st.get("why")))) for st in steps)
+    if excl or disputed or result.get("decision") == "denied":
+        if result.get("conditional_estimate") is not None or result.get("payable"):
+            steps.append({"name": "no_figure_on_exclusion", "exclusions": excl, "dropped": result.get("conditional_estimate")})
+        result["payable"], result["conditional_estimate"] = None, None
+        result["amount_status"] = "adjuster_decides"
+        result["reason"] = re.sub(r"[^.]*\b(?:recommended amount|reference figure|estimate[sd]? at|would pay)\b[^.]*\.\s*", "", str(result.get("reason") or ""), flags=re.I).strip()
+        result["math_steps"] = []
+        result["covered_amount"] = None
+        if result.get("authority"):
+            result["authority"]["amount"], result["authority"]["exceeded"] = None, False
+            result["reason"] = re.sub(r"\s*Above desk authority \(\$[\d,]+\): needs supervisor sign-off\.", "", str(result.get("reason") or ""))
+    return result
+
+
 CLAIM_WORDS = re.compile(r"\b(burst|leak|flood|damage|damaged|destroyed|collapsed|backed up|fire|stolen|theft|tore|claim(?:ed)? amount|assess)\b", re.I)
 
 
@@ -613,6 +635,7 @@ def assess(claim, session_id=None):
     result = adjuster_rules(result, steps, claim)
     if result.get("decision") != "answer":
         result = authority_check(result, steps)
+        result = no_figure_when_disputed(result, steps)
         result["documents_to_request"] = documents_to_request(claim)
     result = guard_answer(result, steps)
     steps.append({"name": "quote_check", **result["quote_check"]})
@@ -651,7 +674,9 @@ def reply_text(r):
     parts = [f"Draft coverage assessment for the adjuster (not a payment authorization): {label}."]
     if r.get("needs_human") or r.get("decision") == "refer":
         parts.append("No amount is recommended for payment; the adjuster decides.")
-        if r.get("conditional_estimate") is not None:
+        if r.get("amount_status") == "adjuster_decides":
+            parts.append("Amount: the adjuster decides, because an exclusion or the cause of loss is in question.")
+        elif r.get("conditional_estimate") is not None:
             parts.append(f"Reference figure only, if the adjuster finds the covered part applies: {fmt_money(r['conditional_estimate'])}.")
     elif r.get("payable"):
         parts.append(f"Recommended amount, subject to adjuster approval: {fmt_money(r['payable'])}.")

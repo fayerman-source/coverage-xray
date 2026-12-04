@@ -92,6 +92,7 @@
   #claim{field-sizing:content;min-height:44px;max-height:120px;box-sizing:border-box}
   a.source small{white-space:nowrap}
   .poltoggle{display:none}
+  .wf .adj{font-weight:800;color:var(--accent)}
 
   /* Phones and small tablets: one column, decision first */
   @media (max-width: 760px){
@@ -238,7 +239,8 @@ function waterfall(r, refer){
     const deductible = Math.min(capped, amount(r.deductible) ?? 0);
     row("Deductible", deductible, capped - deductible, "limit", true);
   }
-  row(refer ? "Reference figure" : "Recommended", amount(refer ? r.conditional_estimate : r.payable), 0, "grant", false, refer);
+  if (r.amount_status === "adjuster_decides") rows.push(`<div class="row"><span>Amount</span><div class="adj">Adjuster decides</div><span class="amt"></span></div>`);
+  else row(refer ? "Reference figure" : "Recommended", amount(refer ? r.conditional_estimate : r.payable), 0, "grant", false, refer);
   return `<div class="wf sec"><h4>Money</h4>${rows.join("")}</div>`;
 }
 
@@ -247,7 +249,7 @@ function checks(r, refer){
   const failed = r.quote_check?.unverified?.length ?? 0;
   const icon = checked && !failed ? '<span class="ok">✓</span>' : '<span class="bad">✕</span>';
   const math = r.covered_amount != null && r.decision !== "answer" ? '<li><span class="ok">✓</span> Math done in code</li>' : "";
-  return `<section class="sec checks"><h4>Checks on this answer</h4><ul><li>${icon} Quotes verified: ${Math.max(0,checked-failed)} of ${checked}</li>${math}${refer ? "<li>Sent to a human</li>" : ""}${r.authority ? `<li>${r.authority.exceeded ? "⚠" : "✓"} Desk authority ${money(r.authority.limit)}${r.authority.exceeded ? ": above it, needs supervisor sign-off" : ": within it"}</li>` : ""}</ul></section>`;
+  return `<section class="sec checks"><h4>Checks on this answer</h4><ul><li>${icon} Quotes verified: ${Math.max(0,checked-failed)} of ${checked}</li>${math}${refer ? "<li>Sent to a human</li>" : ""}${r.authority && r.authority.amount ? `<li>${r.authority.exceeded ? "⚠" : "✓"} Desk authority ${money(r.authority.limit)}${r.authority.exceeded ? ": above it, needs supervisor sign-off" : ": within it"}</li>` : ""}</ul></section>`;
 }
 
 function render(r){
@@ -260,7 +262,8 @@ function render(r){
   if (!isAnswer) {
     head += refer ? `<div class="noauth">No payment authorized — sent to adjuster</div>` : "";
     const total = refer ? r.conditional_estimate : r.payable;
-    if (total != null) head += `<div class="pay">${money(total)}<small>${refer ? "reference figure only · adjuster decides" : "recommended · adjuster approves"}</small></div>`;
+    if (r.amount_status === "adjuster_decides") head += `<div class="pay"><small>No amount shown while an exclusion or the cause of loss is in question.</small></div>`;
+    else if (total != null) head += `<div class="pay">${money(total)}<small>${refer ? "reference figure only · adjuster decides" : "recommended · adjuster approves"}</small></div>`;
   }
   const wf = isAnswer ? "" : waterfall(r, refer);
   const chips = (r.clauses||[]).map(c => { const role = c.verified===false ? "unverified" : (c.role||"grant"); const id = String(c.id||"").toUpperCase().replace(/[^A-Z0-9]/g,"");
