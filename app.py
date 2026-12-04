@@ -523,9 +523,59 @@ def authority_check(result, steps):
 CLAIM_WORDS = re.compile(r"\b(burst|leak|flood|damage|damaged|destroyed|collapsed|backed up|fire|stolen|theft|tore|claim(?:ed)? amount|assess)\b", re.I)
 
 
+QUESTION_START = re.compile(r"^(what|what's|whats|how|when|is|are|does|do|can|which|who|where|tell me|explain|list|give me)\b", re.I)
+
+
 def looks_like_question(text):
     t = text.strip()
-    return t.endswith("?") and len(t) < 300 and not CLAIM_WORDS.search(t)
+    if not (t.endswith("?") or QUESTION_START.match(t)) or len(t) >= 300:
+        return False
+    # A general question may mention a peril ("does it cover a slow leak?"); a claim has an amount or a date.
+    has_facts = re.search(r"\$\s*\d|\b\d[\d,]*\s*(?:k|dollars)\b|\b(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\.? \d{1,2}\b", t, re.I)
+    return not CLAIM_WORDS.search(t) or (not has_facts and bool(re.search(r"\b(policy|cover|covered|covers|coverage|limit|deductible|exclu\w*)\b", t, re.I)))
+
+
+# ---------- policy facts answered from the policy text in code ----------
+
+CLAUSE_TEXT = {m.group(1).replace("-", ""): m.group(2).strip() for m in re.finditer(r"^- ([A-Z]+-?\d+)\. (.+)$", POLICY, re.M)}
+HEADER_LINE = next((l for l in POLICY.splitlines() if l.startswith("Policy no.")), "")
+NOT_IN_POLICY = "This policy does not include {what}. Its Declarations list Coverage A, Dwelling ($400,000) and Coverage C, Personal Property ($200,000), plus the WB-1 Water Backup endorsement."
+# (question pattern, clause ids, answer). Most specific first; the first match wins.
+POLICY_FACTS = [
+    (r"\b(liability|coverage e|personal liability|bodily injury|lawsuit|sued)\b", [], NOT_IN_POLICY.format(what="liability coverage (no Coverage E)")),
+    (r"\b(medical payments?|coverage f)\b", [], NOT_IN_POLICY.format(what="medical payments coverage (no Coverage F)")),
+    (r"\b(loss of use|additional living|ale\b|hotels?|living expenses|coverage d)\b", [], NOT_IN_POLICY.format(what="loss of use or additional living expense coverage (no Coverage D)")),
+    (r"\b(other structures?|detached|garage|shed|fence|coverage b)\b", [], NOT_IN_POLICY.format(what="other structures coverage (no Coverage B)")),
+    (r"\b(premium|price|cost of (?:the )?policy|how much do i pay|billing)\b", [], "The premium is not stated in this policy. For billing or premium questions, please contact the insurer's service team."),
+    (r"\b(earthquakes?|landslides?|sinkholes?)\b", ["C1"], "This policy does not mention earthquake. C1 covers sudden and accidental direct physical loss unless excluded; an adjuster would confirm how an earthquake loss is treated."),
+    (r"\bhurricane\b.*\bdeductible|\bdeductible\b.*\bhurricane|windstorm deductible|named storm deductible", ["D4", "L2"], "The hurricane deductible is 2% of Coverage A, which is $8,000. It applies to loss caused by a named hurricane, in place of the $1,000 all-peril deductible (D4). Where two deductibles could apply, only the larger applies (L2)."),
+    (r"\bdeductible", ["D3", "D4"], "The all-peril deductible is $1,000 per occurrence (D3). For loss caused by a named hurricane, the hurricane deductible of 2% of Coverage A ($8,000) applies instead (D4)."),
+    (r"\b(water ?backup|sewer|drain|wb-?1)\b", ["WB1", "WB2", "WB3"], "Water that backs up through sewers or drains is covered up to $10,000 per occurrence under endorsement WB-1 (WB1). It does not cover loss excluded as flood (WB2). The $1,000 all-peril deductible is subtracted after the $10,000 limit (WB3)."),
+    (r"\b(mou?ld|fungus)\b", ["E5", "L1"], "Mold is excluded (E5), except that the policy pays up to $5,000 for mold that results from a loss covered under the policy (L1)."),
+    (r"\b(jewel\w*|watch(?:es)?|furs?)\b", ["L4"], "Theft of jewelry, watches and furs is limited to $1,500 per occurrence (L4)."),
+    (r"\b(roof)\b", ["L6", "C1"], "Roof surfacing more than 15 years old is settled at actual cash value (replacement cost less depreciation) for wind or hail loss (L6). Otherwise roof damage falls under C1, sudden and accidental direct physical loss, unless excluded."),
+    (r"\b(flood|storm surge|surge)\b", ["E1", "E0"], "Flood is excluded: surface water, waves, storm surge, tidal water, or overflow of a body of water, whether or not driven by wind (E1). The exclusion applies regardless of any other cause contributing concurrently or in any sequence (E0)."),
+    (r"\b(seepage|slow leak|leak(?:ing)? (?:over|for)|14 days)\b", ["E3"], "Continuous or repeated seepage or leakage of water over 14 days or more is excluded (E3)."),
+    (r"\b(notice|report(?:ing)? (?:a )?(?:claim|loss)|how (?:long|soon)|deadline|60 days)\b", ["L3"], "The insured must give prompt notice. Notice later than 60 days after discovery may void coverage if it prejudices the insurer (L3)."),
+    (r"\b(police|receipts?|proof of loss|inventory|duties)\b", ["L5"], "After a loss: for theft, notify the police; for any loss, give the insurer an inventory of damaged or stolen property with receipts, bills or other proof of value (L5)."),
+    (r"\b(personal property|contents|belongings|coverage c)\b", ["D2"], "Coverage C, Personal Property, has a limit of $200,000 (D2)."),
+    (r"\b(dwelling|coverage a|the house|structure)\b", ["D1"], "Coverage A, Dwelling, has a limit of $400,000 (D1)."),
+    (r"\b(coverage limits?|limits?|how much coverage|maximum|max)\b", ["D1", "D2", "D5"], "Coverage A, Dwelling: $400,000 (D1). Coverage C, Personal Property: $200,000 (D2). Water backup under WB-1: $10,000 (D5)."),
+    (r"\b(policy period|effective|expir\w*|start date|end date|renew\w*|when does (?:the|my) policy)\b", [], "The policy period is Jan 1 - Dec 31, 2026."),
+    (r"\b(policy (?:no|number)|insured|named insured|address|who is covered)\b", [], "Policy no. EM-000-DEMO. Insured: Jordan Sample, 14 Demo Lane, Brooklyn NY. Policy period: Jan 1 - Dec 31, 2026."),
+    (r"\b(exclusions?|what(?:'s| is) not covered)\b", ["E0", "E1", "E3", "E4", "E5"], "The exclusions are: flood, including storm surge (E1); water backup, which WB-1 changes; continuous seepage over 14 days or more (E3); wear and tear, deterioration, rot (E4); and mold, except as provided in L1 (E5). E0 applies them regardless of any concurrent or sequential cause."),
+    (r"\b(endorsements?)\b", ["D5"], "One endorsement is attached: WB-1 Water Backup, with a $10,000 limit (D5)."),
+]
+
+
+def fact_answer(question):
+    q = question.lower()
+    for pat, ids, answer in POLICY_FACTS:
+        if re.search(pat, q, re.I):
+            clauses = [{"id": i, "role": CLAUSE_ROLES.get(i, "condition"), "quote": CLAUSE_TEXT[i]} for i in ids if i in CLAUSE_TEXT]
+            return {"decision": "answer", "answer": answer, "reason": answer, "clauses": clauses,
+                    "payable": None, "conditional_estimate": None, "needs_human": False, "math_steps": [], "source": "policy_facts"}
+    return None
 
 def assess(claim, session_id=None):
     session_id = session_id or str(uuid.uuid4())
@@ -540,7 +590,10 @@ def assess(claim, session_id=None):
         return {"error": f"Model not configured ({MODEL_KEY_VAR} missing).", "claimed": amount,
                 "agent_id": agent_id(), "prompt_version": prompt_version(), "configured": configured()}
     t0 = time.time()
-    raw = call_model(messages)
+    fact = fact_answer(claim) if prompt_version() != "v1" and looks_like_question(claim) else None
+    if fact:
+        steps.append({"name": "policy_fact_lookup", "clauses": [c["id"] for c in fact["clauses"]]})
+    raw = json.dumps(fact) if fact else call_model(messages)
     latency = int((time.time() - t0) * 1000)
     steps.append({"name": "model_decision", "latency_ms": latency})
     result = parse_json(raw)
