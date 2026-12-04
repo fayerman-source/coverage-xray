@@ -245,7 +245,7 @@ def guard_answer(result, steps):
         result["clauses"] = [c for c in result.get("clauses") or [] if c.get("verified")]
     return result
 
-def compute_payout(result, steps):
+def compute_payout(result, steps, claim=""):
     """v2: the model classifies; code does the arithmetic (cap first, then deductible)."""
     if result.get("decision") == "answer" or "covered_amount" not in result:
         return result
@@ -255,6 +255,16 @@ def compute_payout(result, steps):
         except Exception:
             return None
     covered, limit, ded = num(result.get("covered_amount")), num(result.get("limit")), num(result.get("deductible")) or 0.0
+    # D4/L2: a named-hurricane loss uses the hurricane deductible (2% of Coverage A = $8,000) in place of D3.
+    if re.search(r"\bhurricane\b", claim or "", re.I) and ded < 8000:
+        steps.append({"name": "hurricane_deductible", "from": ded, "to": 8000})
+        ded = 8000.0
+        result["deductible"] = ded
+    # E0 anti-concurrent causation: covered wind/rain plus excluded surge/flood in one event -> adjuster decides.
+    if covered and covered > 0 and re.search(r"\b(surge|flood|flooded|flooding)\b", claim or "", re.I) and re.search(r"\b(wind|roof|rain)\b", claim or "", re.I):
+        steps.append({"name": "concurrent_causation_referral"})
+        result["decision"], result["needs_human"] = "refer", True
+        result["reason"] = (result.get("reason") or "") + " Covered wind damage and excluded flood or surge came from the same event; E0 could reach both, so an adjuster must decide."
     if covered is None:
         return result
     roles = {str(c.get("role")) for c in result.get("clauses") or []}
@@ -313,7 +323,7 @@ def assess(claim, session_id=None):
                   "math_steps": [], "clauses": [], "raw": raw[:2000]}
     steps.append({"name": "clause_lookup", "clauses": [c.get("id") for c in result.get("clauses") or []]})
     result = check_quotes(result)
-    result = compute_payout(result, steps)
+    result = compute_payout(result, steps, claim)
     result = guard_answer(result, steps)
     steps.append({"name": "quote_check", **result["quote_check"]})
     if result.get("needs_human") or result.get("decision") == "refer":
