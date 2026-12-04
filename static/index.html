@@ -220,6 +220,7 @@ function render(r){
 $("#pick").onchange = e => { const c = CLAIMS.find(x => String(x.id) === e.target.value); if (c) $("#claim").value = c.text; };
 $("#go").onclick = async () => {
   const claim = $("#claim").value.trim(); if (!claim) return;
+  if (SPEAK.audio) { SPEAK.audio.pause(); SPEAK.audio = null; $("#speak").textContent = "🔊 Read aloud"; }
   $("#go").disabled = true; paint([]);
   $("#out").innerHTML = `<h2>Draft coverage call</h2><div class="spinner"></div><div class="empty" style="margin-top:0">Reading the policy… (can take up to a minute)</div>`;
   try { const r = await fetch("/api/assess", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({claim})}); render(await r.json()); }
