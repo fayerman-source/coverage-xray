@@ -172,7 +172,7 @@ function waterfall(r, refer){
     const deductible = Math.min(capped, amount(r.deductible) ?? 0);
     row("Deductible", deductible, capped - deductible, "limit", true);
   }
-  row(refer ? "Conditional estimate" : "Payable", amount(refer ? r.conditional_estimate : r.payable), 0, "grant", false, refer);
+  row(refer ? "Reference figure" : "Recommended", amount(refer ? r.conditional_estimate : r.payable), 0, "grant", false, refer);
   return `<div class="wf sec"><h4>Money</h4>${rows.join("")}</div>`;
 }
 
@@ -194,7 +194,7 @@ function render(r){
   if (!isAnswer) {
     head += refer ? `<div class="noauth">No payment authorized — sent to adjuster</div>` : "";
     const total = refer ? r.conditional_estimate : r.payable;
-    if (total != null) head += `<div class="pay">${money(total)}<small>${refer ? "conditional estimate for the adjuster" : "proposed payable"}</small></div>`;
+    if (total != null) head += `<div class="pay">${money(total)}<small>${refer ? "reference figure only · adjuster decides" : "recommended · adjuster approves"}</small></div>`;
   }
   const wf = isAnswer ? "" : waterfall(r, refer);
   const chips = (r.clauses||[]).map(c => { const role = c.verified===false ? "unverified" : (c.role||"grant"); const id = String(c.id||"").toUpperCase().replace(/[^A-Z0-9]/g,"");
@@ -231,7 +231,7 @@ const SPEAK = {audio: null, url: null, loading: false};
 $("#speak").onclick = async () => {
   if (!last) return;
   const refer = last.needs_human || last.decision === "refer";
-  const text = `Draft decision: ${String(last.decision).replace("_"," ")}. ` + (refer ? "No payment authorized. This claim goes to an adjuster. " : `Proposed payment ${money(last.payable)}. `) + (last.reason||"");
+  const text = `Draft assessment for the adjuster: ${String(last.decision).replace("_"," ")}. ` + (refer ? "No amount is recommended for payment. An adjuster decides. " : `Recommended amount, subject to adjuster approval: ${money(last.payable)}. `) + (last.reason||"");
   const btn = $("#speak");
   const label = t => { btn.textContent = t; };
   if (SPEAK.loading) return;
